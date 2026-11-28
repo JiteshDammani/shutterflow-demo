@@ -1,0 +1,33 @@
+{
+  "summary": "Re-tested the OWNER_EMAILS auth/role fix. Backend: 7/7 pytest pass. shreejeegas@gmail.com has role owner in the database. With a temporary session, /auth/me returns owner and /settings and /dashboard return 200. With the role set to 'pending' in the database, /auth/me re-resolves it to owner and saves that back to the database. Pending user: /auth/me returns pending and /dashboard returns 403 with code pending. After the owner adds the email to staff_emails, the user becomes staff and the dashboard returns 200. After the email is removed, the dashboard returns 403 and the role goes back to pending. Frontend at 390x844: the Access pending notice shows with the recheck and switch-account buttons (48px tall). After the owner adds the email by API, tapping 'Check access again' opens dashboard-screen as staff. All data is restored: staff_emails=['staff.test@shutterflow.app'], pending.test role is pending, the real owner is still owner, and the temporary session is deleted.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "login-screen", "issues": [
+        "The caption 'The first account to sign in becomes the studio owner.' is now misleading, because owners are also set by OWNER_EMAILS. Reword it or remove it.",
+        "Tapping 'Check access again' while still pending gives no feedback: no loading state and no 'still pending' message. Users may think the button does nothing.",
+        "The pending notice says 'then sign in again', but the user only needs to tap 'Check access again'."
+      ]}
+    ],
+    "react_native_issues": []
+  },
+  "test_report_links": ["/app/backend/tests/test_owner_role_fix.py", "/app/test_reports/pytest/pytest_owner_fix.xml"],
+  "action_items": [
+    "(Minor) Update the login caption to match the OWNER_EMAILS behaviour.",
+    "(Minor) Add a loading state and a 'still pending' message to login-recheck-button."
+  ],
+  "critical_code_review_comments": [
+    "resolve_role still has the fallback 'no owner exists -> first user becomes owner'. If OWNER_EMAILS is set, consider turning this off so an unknown account cannot claim owner on a fresh database.",
+    "Seeded owner.test@shutterflow.app is still an owner alongside the real owner. Consider removing it, or demoting it in production.",
+    "Leftover TEST_ inquiries from earlier test runs (TEST_Dup_*, TEST_Dup2_*) and TEST_M_* team members show on the live dashboard. Clean them up by id."
+  ],
+  "updated_files": ["/app/backend/tests/test_owner_role_fix.py"],
+  "success_rate": {"backend": "100%", "frontend": "100%"},
+  "seed_data_creation": "None. A temporary session TEST_tmp_* for the real owner was created and then deleted.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "The preview ingress returns 403 to Python urllib's default User-Agent. Set a User-Agent header, or use requests or curl. Settings are stored in db.settings {key:'main', data:{...}}.",
+  "rca_of_issue": "Original bug: a seeded owner already existed, so resolve_role sent the real user to pending. Fix verified: when an email is in OWNER_EMAILS, resolve_role returns owner even if the stored role is pending, and /auth/me saves the corrected role."
+}

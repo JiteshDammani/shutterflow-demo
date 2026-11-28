@@ -254,11 +254,15 @@ async def owner_user(user: dict = Depends(active_user)) -> dict:
     return user
 
 
+def owner_emails() -> List[str]:
+    return [e.strip().lower() for e in os.environ.get("OWNER_EMAILS", "").split(",") if e.strip()]
+
+
 async def resolve_role(email: str, existing: Optional[dict]) -> str:
-    if existing and existing.get("role") == "owner":
+    if (existing and existing.get("role") == "owner") or email.lower() in owner_emails():
         return "owner"
-    if not await db.users.find_one({"role": "owner"}):
-        return "owner"
+    if not owner_emails() and not await db.users.find_one({"role": "owner"}):
+        return "owner"  # no owner configured: first sign-in claims the studio
     s = await get_settings()
     return "staff" if email.lower() in [e.lower() for e in s["staff_emails"]] else "pending"
 

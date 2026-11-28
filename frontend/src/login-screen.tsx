@@ -8,11 +8,13 @@ import { makeStyles, spacing, useTheme } from "@/src/theme";
 import { Button, T } from "@/src/ui";
 
 export function LoginScreen() {
-  const { signIn, error, user, signOut } = useAuth();
+  const { signIn, error, user, signOut, refresh } = useAuth();
   const insets = useSafeAreaInsets();
   const s = useStyles();
   const { colors } = useTheme();
   const [busy, setBusy] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [still, setStill] = useState(false);
   const pending = user?.role === "pending";
   return (
     <View style={[s.root, { paddingTop: insets.top + spacing.xxxl, paddingBottom: insets.bottom + spacing.xl }]} testID="login-screen">
@@ -26,7 +28,12 @@ export function LoginScreen() {
       {pending ? (
         <View style={s.notice} testID="login-pending-notice">
           <T v="h3">Access pending</T>
-          <T>{user?.email} is signed in but not yet added as staff. Ask the studio owner to add this email in Settings → Staff access, then sign in again.</T>
+          <T>{user?.email} is signed in but not yet added as staff. Ask the studio owner to add this email in Settings → Staff access, then tap “Check access again”.</T>
+          <Button title="Check access again" loading={checking} testID="login-recheck-button" onPress={async () => {
+            setChecking(true);
+            try { await refresh(); setStill(true); } finally { setChecking(false); }
+          }} />
+          {still ? <T v="caption" testID="login-still-pending">Still waiting for access. Ask the owner to add this email, then check again.</T> : null}
           <Button variant="secondary" title="Use another account" onPress={signOut} testID="login-switch-account-button" />
         </View>
       ) : null}
@@ -40,7 +47,7 @@ export function LoginScreen() {
         onPress={async () => { setBusy(true); try { await signIn(); } finally { setBusy(false); } }}
       />
       <T v="caption" color={colors.muted} style={{ textAlign: "center", marginTop: spacing.md }}>
-        The first account to sign in becomes the studio owner.
+        Staff need the studio owner to add their Google email before they can sign in.
       </T>
     </View>
   );

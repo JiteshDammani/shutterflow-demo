@@ -35,3 +35,7 @@ Android-only photography/cinematography business app: inquiries, quotations (PDF
 - P1: Multi-day events / overnight time ranges
 - P2: Object storage for logo/attachments; Google Drive API upload; WhatsApp Business API sending
 - P2: Granular staff permissions
+
+## 2026-11-28 — Owner access fix
+- Real owner stuck on "Access pending": test owner had claimed first-user slot. Fixed: backend env OWNER_EMAILS (shreejeegas@gmail.com) always owner; when set, first-sign-in no longer auto-claims owner.
+- Pending screen: "Check access again" button with loading + still-pending message.

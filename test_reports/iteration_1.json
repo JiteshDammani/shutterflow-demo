@@ -1,0 +1,49 @@
+{
+  "summary": "First run. Backend: 19/19 pytest cases pass against the public URL. They cover role gating, client dedupe and force_new, quotation numbering, totals, revisions, convert and double-convert, capacity warn/full at limits 3 and 5 (cancelled bookings and Tentative bookings are not counted), team default rates, assignment conflicts, availability, reschedule conflicts, cancel freeing a member, client payment installments, overpay, zero/negative amounts, void, all message kinds (receipt cumulative/balance correct, phone gets 91 prefix), team payments, expenses, finance (estimated_profit, net_cash), deliverable links (invalid_url, link_history), dashboard, reminders, reports and backup. Found 2 backend defects. (1) HIGH: the activity history shows payment, expense and team-payment amounts to staff. (2) MEDIUM: a race in quotation convert, where concurrent requests created 3 bookings from one quote. Frontend at 390x844 works end to end: login, token bypass, dashboard, calendar month/week/day with count badges, Work tabs and search, quote creation, WhatsApp sheet, Accepted, convert with capacity confirm sheet, booking tabs, record payment, team assign with default rate, prep toggle, deliverable and link with invalid URL error, delivery message, settings save of daily capacity, More tab, and staff view (no Quotes tab, no Money tab, limited More menu). No red screens or page errors. Deprecated packages detected: none (no expo-av, expo-barcode-scanner or expo-background-fetch). SafeAreaView issues detected: none.",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "GET /api/bookings/{id} and GET /api/clients/{id} (activities)", "issue": "Staff receive activity entries with money details, e.g. 'Payment received — ₹5,000 via UPI', 'Payment voided ₹40,000', 'Expense added Travel ₹2,000', 'Team payment made ₹5,000 to X', 'Booking updated total_amount: ...'. This shows in the staff booking History UI and breaks the rule that staff cannot see payments or expenses. Fix: when role != owner, filter activities by entity_type (payment, team_payment, expense, quotation, settings) and remove total_amount from 'Booking updated' details. Reference: server.py:870-872 and the clients/{cid} handler around line 415.", "priority": "HIGH"},
+      {"endpoint": "POST /api/quotations/{qid}/convert", "issue": "Race condition: 4 concurrent convert calls returned [200,200,200,409] and created 3 bookings from one quotation. The booking_id check runs before save_booking without any lock or atomic claim. Fix: atomically claim the quote first (find_one_and_update {id, booking_id: null} -> set booking_id 'pending'), or do the check inside capacity_lock. A double tap on mobile can trigger this. Reproduce: /app/backend/tests/race_convert_check.py", "priority": "MEDIUM"}
+    ],
+    "minor": [
+      {"endpoint": "POST /api/quotations", "issue": "QuoteIn.terms defaults to '', so `q.terms if q.terms is not None else s['quote_terms']` never applies the default terms for API callers that omit terms. The UI prefills terms, so this only affects API use. server.py:485,569"},
+      {"endpoint": "capacity_guard messages", "issue": "Messages use the raw ISO date ('1 event already booked on 2026-11-30') instead of a formatted date such as '30 Nov 2026'. server.py:~670-680"},
+      {"endpoint": "POST /api/messages/render kind=quotation", "issue": "An empty venue renders as 'on 30 Nov 2026 at -.' in the client message. Consider leaving out the 'at {venue}' part when there is no venue."},
+      {"endpoint": "POST /api/messages/render kind=delivery", "issue": "When the link label equals the deliverable type, the line duplicates: 'Edited Photos - Edited Photos: https://...'"}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "Owner-only routes", "issue": "A staff user can open /settings directly by URL and the Settings form (with Save button) renders. The backend blocks PUT with 403, so there is no data risk, but the frontend has no role guard on owner-only screens (settings, reports, quotes/*).", "testID": "settings-save-button", "priority": "LOW"}
+    ],
+    "integration_issues": [
+      {"flow": "Staff booking detail History", "issue": "Shows payment amounts (comes from the backend activities leak above).", "affected_testIDs": ["booking-detail-screen"]}
+    ],
+    "design_issues": [
+      {"screen": "Dashboard", "issues": ["The 'Pending' stat card truncates large INR values ('₹4,70,0…') at 390px width. Use adjustsFontSizeToFit/minimumFontScale or a compact format (₹4.7L)."]}
+    ],
+    "react_native_issues": []
+  },
+  "test_report_links": ["/app/backend/tests/test_shutterflow_api.py", "/app/backend/tests/race_convert_check.py", "/app/backend/tests/cleanup_test_data.py", "/app/test_reports/pytest/pytest_results.xml"],
+  "action_items": [
+    "HIGH: Filter activities for staff in GET /api/bookings/{id} and GET /api/clients/{id}. Hide payment, void, expense, team-payment and quotation entries, and drop total_amount from 'Booking updated' details.",
+    "MEDIUM: Make quotation convert atomic (claim booking_id with find_one_and_update before creating the booking, or run the check inside capacity_lock).",
+    "LOW: Default quote terms when terms are omitted (make QuoteIn.terms Optional[str] = None).",
+    "LOW: Format dates in capacity warning/full messages; leave out the empty venue in the quotation template; avoid the duplicate type/label in the delivery message.",
+    "LOW: Add a role guard (redirect) for staff on owner-only routes (/settings, /reports, /quotes/*).",
+    "LOW: Fix truncation of the dashboard Pending stat."
+  ],
+  "critical_code_review_comments": [
+    "server.py is 1676 lines; split it into routers (auth, clients, quotations, bookings, team, payments, deliverables, messages, reports).",
+    "The convert endpoint has no concurrency protection (confirmed by the race test).",
+    "Staff redaction is done per field in enrich_bookings and get_booking, but activities skip it. Centralize role-based redaction.",
+    "Bookings have no delete endpoint (only Cancel), so test data cannot be fully removed."
+  ],
+  "updated_files": ["/app/backend/tests/test_shutterflow_api.py", "/app/backend/tests/race_convert_check.py", "/app/backend/tests/cleanup_test_data.py"],
+  "success_rate": {"backend": "95% (19/19 functional tests pass; 2 defects found by extra checks: staff activity leak and convert race)", "frontend": "100% of tested flows work; 1 low-priority route-guard gap"},
+  "seed_data_creation": "Created TEST_-prefixed clients, quotations (SF-Q-2026-000x), team members (TEST_M_*), bookings (dates 2032-2039 plus 2026-11-30), payments, expenses and deliverables. Cleanup: all TEST_ bookings created today were set to Cancelled (there is no delete API), TEST_ clients were archived and TEST_M_ members deactivated. daily_capacity was restored to 3.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Run pytest with -n0 (xdist is on by default and the tests share module STATE). Export EXPO_PUBLIC_BACKEND_URL from frontend/.env. GET /api/bookings/{id} returns {booking, assignments, deliverables, activities, payments?, expenses?}. POST payments returns {payment, finance}. Errors look like {detail:{code,message}}. Web token bypass: localStorage auth_token = JSON string. Segmented testIDs are `${testID}-${option.toLowerCase()}`; SelectField options are `${testID}-option-${value}`.",
+  "rca_of_issue": "Staff leak: get_booking/get_client return db.activities unfiltered, and log_activity writes money amounts into details. Convert race: the booking_id check (server.py:839) and the booking_id set (850) are not atomic, so parallel requests all pass the check before any of them writes."
+}

@@ -1,0 +1,143 @@
+{
+  "app_name": "SHUTTERFLOW",
+  "personality": "1 iOS-Native Clean (Adapted for Android Professional)",
+  "personality_one_liner": "A highly professional, content-first monochrome command center that stays out of the way so photography data and imagery can shine.",
+  "color": {
+    "surface": "#FAFAFA",
+    "onSurface": "#18181B",
+    "surfaceSecondary": "#F4F4F5",
+    "onSurfaceSecondary": "#27272A",
+    "surfaceTertiary": "#E4E4E7",
+    "onSurfaceTertiary": "#3F3F46",
+    "surfaceInverse": "#18181B",
+    "onSurfaceInverse": "#FAFAFA",
+    "muted": "#71717A",
+    "brand": "#18181B",
+    "onBrand": "#FAFAFA",
+    "brandPrimary": "#18181B",
+    "onBrandPrimary": "#FAFAFA",
+    "brandSecondary": "#3F3F46",
+    "onBrandSecondary": "#FAFAFA",
+    "brandTertiary": "#E4E4E7",
+    "onBrandTertiary": "#18181B",
+    "success": "#2E523A",
+    "onSuccess": "#FFFFFF",
+    "warning": "#7C5E10",
+    "onWarning": "#FFFFFF",
+    "error": "#7F1D1D",
+    "onError": "#FFFFFF",
+    "info": "#27272A",
+    "onInfo": "#FFFFFF",
+    "border": "#E4E4E7",
+    "borderStrong": "#D4D4D8",
+    "divider": "#F4F4F5"
+  },
+  "typography": {
+    "displayFontFamily": "Plus Jakarta Sans",
+    "textFontFamily": "Geist",
+    "scale": {
+      "sm": 12,
+      "base": 14,
+      "lg": 16,
+      "xl": 20,
+      "2xl": 24
+    }
+  },
+  "spacing": {
+    "rule": "Use generous Android-compliant padding (16-20dp containers) and distinct touch targets (44px minimum) to ensure high scannability without clutter.",
+    "xs": 4,
+    "sm": 8,
+    "md": 12,
+    "lg": 16,
+    "xl": 24,
+    "2xl": 32,
+    "3xl": 48
+  },
+  "radius_tokens": {
+    "sm": 6,
+    "md": 12,
+    "lg": 20,
+    "pill": 999
+  },
+  "shadow_tier": 1,
+  "navigation": "bottom_tabs",
+  "icon_set": "Phosphor",
+  "glassmorphism": {
+    "enabled": false,
+    "do's": [
+      "Use solid surfaceSecondary with subtle elevation for Android-friendly performance",
+      "Rely on solid sticky headers and solid bottom confirm bars instead of glass"
+    ],
+    "dont's": [
+      "Do not use blur for list items or data grids",
+      "Do not use glass effects that reduce text legibility on dense dashboards"
+    ]
+  },
+  "platform_libraries": {
+    "glass": {
+      "ios": "expo-glass-effect",
+      "android": "expo-blur",
+      "low_end_android_fallback": "solid surfaceSecondary"
+    },
+    "image": "expo-image",
+    "blur": "expo-blur",
+    "bottom_sheet": "@gorhom/bottom-sheet",
+    "animation": "react-native-reanimated",
+    "gesture": "react-native-gesture-handler"
+  },
+  "screens": [
+    {
+      "name": "Dashboard",
+      "purpose": "A structured command center displaying high-level stats, quick actions, and recent activity using stacked lists.",
+      "states": {
+        "loading": "Skeleton UI matching the stacked card layout",
+        "empty": "Illustration of a clean desk with a message 'No activity yet. Share your first quotation.'",
+        "error": "Message 'Failed to load dashboard data.' with a 'Retry' action button."
+      },
+      "layout": "Use a modular 'stacked list pattern'. Display summary metrics in a 2-column grid at the top. Follow with a list for upcoming bookings and pending quotations using cards (surfaceSecondary) with clear typography hierarchy and badges (brandTertiary) for statuses."
+    },
+    {
+      "name": "Calendar & Bookings",
+      "purpose": "Monthly/weekly date grid showing availability and daily capacity counts, facilitating conflict-free assignments.",
+      "states": {
+        "loading": "Spinner centered on the calendar grid area",
+        "empty": "No bookings selected state showing standard monthly view",
+        "error": "Message 'Unable to sync calendar.' with a 'Retry' action button."
+      },
+      "layout": "Container padding of 16dp. Date tiles should be 40x40px with a 4-8px gap. Show booking counts as small numeric badges on date tiles. Unavailable days must use strikethroughs or dashed outlines, not just color shifts. Use a sticky bottom bar (56px tall) for confirming new slot selections."
+    },
+    {
+      "name": "Quotations & Ledger",
+      "purpose": "Professional builder for line items, deliverables, and installment tracking.",
+      "states": {
+        "loading": "Spinner centered on the ledger",
+        "empty": "Illustration of a soft abstract shape with 'No quotations found. Create a new one.'",
+        "error": "Message 'Failed to load financial records.' with a 'Retry' action button."
+      },
+      "layout": "Vertical flow with distinct surface separation. Use surfaceSecondary for itemized rows and surface for the total summary. Form inputs must have labels above inputs. Ensure a fixed 'Save Quotation' or 'Send PDF' CTA pinned at the bottom above the safe area."
+    }
+  ],
+  "images": {
+    "app_logo": {
+      "url": "https://images.unsplash.com/photo-1770319778939-1a6378837803?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NDk1Nzd8MHwxfHNlYXJjaHwxfHxjYW1lcmElMjBhcGVydHVyZSUyMGxvZ28lMjBtaW5pbWFsaXN0fGVufDB8fHx8MTc5NTg2NTM4Nnww&ixlib=rb-4.1.0&q=85",
+      "alt": "Camera lens cap, representing aperture/shutter minimalism"
+    },
+    "hero_background": {
+      "url": "https://images.unsplash.com/photo-1593704212686-6d52058fb516?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA1MTN8MHwxfHNlYXJjaHwzfHxwcm9mZXNzaW9uYWwlMjBjYW1lcmElMjBsZW5zJTIwYWJzdHJhY3R8ZW58MHx8fHwxNzk1ODY1Mzg2fDA&ixlib=rb-4.1.0&q=85",
+      "dark": "https://images.unsplash.com/photo-1593704212686-6d52058fb516?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA1MTN8MHwxfHNlYXJjaHwzfHxwcm9mZXNzaW9uYWwlMjBjYW1lcmElMjBsZW5zJTIwYWJzdHJhY3R8ZW58MHx8fHwxNzk1ODY1Mzg2fDA&ixlib=rb-4.1.0&q=85",
+      "alt": "Abstract top-down view of a professional camera lens"
+    },
+    "empty_state_minimal": {
+      "url": "https://images.unsplash.com/photo-1622547748225-3fc4abd2cca0?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA2OTV8MHwxfHNlYXJjaHwxfHxhYnN0cmFjdCUyMHNoYXBlcyUyMHNvZnQlMjBsaWdodCUyMG1pbmltYWxpc3R8ZW58MHx8fHwxNzk1ODY1Mzk1fDA&ixlib=rb-4.1.0&q=85",
+      "alt": "Soft abstract shape to denote empty UI states gracefully"
+    }
+  },
+  "instructions_to_main_agent": [
+    "Strictly adhere to the 'Native Clean' personality but optimize for Android: no heavy glassmorphism, use solid surfaces and subtle elevation.",
+    "Utilize the near-black monochromatic brand palette. This emphasizes the content (client photos, deliverables) rather than the UI.",
+    "Layouts should follow the 16dp horizontal padding rule. Use the 'stacked list' structure for dashboard feed items, applying dividers and status badges to keep data scannable.",
+    "For the calendar grid, use exact 40x40px touch targets for date cells. Mark unavailable slots with strikethroughs or dashed outlines, not just color.",
+    "In the quotation/ledger screens, implement sticky CTAs at the bottom of the scroll view so actions like 'Save PDF' are always accessible without scrolling.",
+    "Always provide loading, empty, and error states for every data-fetching screen. Empty states should feature the provided minimalistic images and a clear CTA."
+  ]
+}

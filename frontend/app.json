@@ -1,22 +1,29 @@
 {
   "expo": {
-    "name": "frontend",
-    "slug": "frontend",
+    "name": "ShutterFlow",
+    "slug": "shutterflow",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
-    "scheme": "frontend",
-    "userInterfaceStyle": "automatic",
+    "scheme": "shutterflow",
+    "userInterfaceStyle": "light",
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.emergent.shutterflowdemo.yk73t2"
+      "bundleIdentifier": "com.emergent.shutterflowdemo.yk73t2",
+      "infoPlist": {
+        "NSPhotoLibraryUsageDescription": "Choose your studio logo for quotations"
+      }
     },
     "android": {
       "adaptiveIcon": {
         "foregroundImage": "./assets/images/adaptive-icon.png",
-        "backgroundColor": "#000000"
+        "backgroundColor": "#18181B"
       },
-      "package": "com.emergent.shutterflowdemo.yk73t2"
+      "package": "com.emergent.shutterflowdemo.yk73t2",
+      "permissions": [
+        "POST_NOTIFICATIONS",
+        "SCHEDULE_EXACT_ALARM"
+      ]
     },
     "web": {
       "bundler": "metro",
@@ -29,16 +36,32 @@
         "expo-splash-screen",
         {
           "image": "./assets/images/splash-image.png",
-          "imageWidth": 200,
+          "imageWidth": 160,
           "resizeMode": "contain",
-          "backgroundColor": "#000000"
+          "backgroundColor": "#18181B"
         }
       ],
       "expo-font",
       "expo-image",
       "expo-secure-store",
       "expo-web-browser",
-      "expo-status-bar"
+      "expo-status-bar",
+      "expo-sharing",
+      "@react-native-community/datetimepicker",
+      "@react-native-vector-icons/ionicons",
+      [
+        "expo-notifications",
+        {
+          "color": "#E8A33D",
+          "icon": "./assets/images/adaptive-icon.png"
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Choose your studio logo for quotations"
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true

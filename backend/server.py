@@ -18,20 +18,22 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
-from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field, field_validator
-from pymongo import ASCENDING, IndexModel, ReturnDocument
 from starlette.middleware.cors import CORSMiddleware
+
+from pgdb import ASCENDING, IndexModel, PgDatabase, ReturnDocument, dsn_from_env
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
-client = AsyncIOMotorClient(os.environ["MONGO_URL"])
-db = client[os.environ["DB_NAME"]]
+# Supabase Postgres. DATABASE_URL = the connection string from Supabase > Connect.
+db = PgDatabase(dsn_from_env(), prefix=os.environ.get("DB_TABLE_PREFIX", ""))
 EMERGENT_SESSION_URL = "https://api.emergent.sh/auth/v1/env/oauth/session-data"
 logger = logging.getLogger("shutterflow")
 
 INDEXES: Dict[str, List[IndexModel]] = {
+    "settings": [IndexModel([("key", ASCENDING)], name="key", unique=True)],
+    "counters": [IndexModel([("key", ASCENDING)], name="key", unique=True)],
     "users": [IndexModel([("email", ASCENDING)], name="email", unique=True),
               IndexModel([("user_id", ASCENDING)], name="user_id", unique=True)],
     "user_sessions": [IndexModel([("session_token", ASCENDING)], name="token", unique=True),
@@ -1692,14 +1694,32 @@ async def ensure_indexes():
                 logger.error("ensure_indexes(%s.%s): %s", coll, m.document["name"], exc)
 
 
+async def purge_expired_sessions():
+    """Postgres has no TTL index, so expired sessions are deleted here (hourly)."""
+    t = db.user_sessions.table
+    while True:
+        try:
+            await db.execute(f"DELETE FROM {t} WHERE (doc->'expires_at'->>'__dt__')::timestamptz < now()")
+        except Exception as exc:
+            logger.error("purge_expired_sessions: %s", exc)
+        await asyncio.sleep(3600)
+
+
 @app.on_event("startup")
 async def startup():
+    await db.connect()
+    for coll in INDEXES.keys() | {"users", "user_sessions", "clients", "quotations", "bookings", "assignments", "team_members",
+                                   "client_payments", "team_payments", "expenses", "deliverables", "activities", "settings", "counters"}:
+        await db[coll].ensure_table()
     app.state.index_task = asyncio.create_task(ensure_indexes())
+    app.state.purge_task = asyncio.create_task(purge_expired_sessions())
 
 
 @app.on_event("shutdown")
 async def shutdown():
-    app.state.index_task.cancel()
-    with suppress(asyncio.CancelledError):
-        await app.state.index_task
-    client.close()
+    for name in ("index_task", "purge_task"):
+        task = getattr(app.state, name)
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+    await db.close()

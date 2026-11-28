@@ -1,11 +1,12 @@
 # Auth/role fix regression: OWNER_EMAILS owner resolution + pending -> staff promotion via settings.staff_emails
+import asyncio
 import os
+import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
 import requests
-from pymongo import MongoClient
 
 
 def _load_env(path):
@@ -21,7 +22,29 @@ def _load_env(path):
 FE = _load_env("/app/frontend/.env")
 BE = _load_env("/app/backend/.env")
 BASE_URL = (os.environ.get("EXPO_BACKEND_URL") or FE["EXPO_PUBLIC_BACKEND_URL"]).rstrip("/") + "/api"
-mdb = MongoClient(BE["MONGO_URL"])[BE["DB_NAME"]]
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from pgdb import PgDatabase  # noqa: E402
+
+
+class _Sync:
+    """Blocking wrapper so these tests can poke the Supabase DB with the same calls as before."""
+
+    def __init__(self, dsn):
+        self._loop = asyncio.new_event_loop()
+        self._db = PgDatabase(dsn)
+
+    def __getattr__(self, coll):
+        c = getattr(self._db, coll)
+
+        class _C:
+            def __getattr__(_, method):
+                fn = getattr(c, method)
+                return lambda *a, **k: self._loop.run_until_complete(fn(*a, **k))
+
+        return _C()
+
+
+mdb = _Sync(os.environ.get("DATABASE_URL") or BE["DATABASE_URL"])
 REAL_OWNER = "shreejeegas@gmail.com"
 PENDING_EMAIL = "pending.test@shutterflow.app"
 STAFF_EMAIL = "staff.test@shutterflow.app"

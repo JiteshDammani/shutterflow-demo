@@ -10,7 +10,7 @@ Android-only photography/cinematography business app: inquiries, quotations (PDF
 
 ## Architecture
 - Expo Router (SDK 58) app, tabs: Home, Calendar, Work, More; stack screens for clients, quotes, bookings, team, reports, reminders, settings
-- FastAPI single `server.py`, MongoDB; all config in `settings` doc (key "main") merged over DEFAULT_SETTINGS
+- FastAPI single `server.py`, Supabase Postgres (via `pgdb.py`); all config in `settings` doc (key "main") merged over DEFAULT_SETTINGS
 - Auth: Emergent Google session → `user_sessions`; first user = owner; staff via `settings.staff_emails`; others pending
 - Capacity & assignment checks done at save time under asyncio locks (single-process server); quote conversion claimed atomically
 - WhatsApp: wa.me deep link + user confirmation ("sent" only recorded when user confirms); share sheet fallback

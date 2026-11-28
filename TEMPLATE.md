@@ -10,7 +10,7 @@ what is here. You do not need to open `package.json`, `yarn.lock`,
 ## 1. What is already running
 
 When your session starts, everything is up: the supervisor programs `expo`,
-`backend` and `mongodb` are running and the preview URL already loads. The
+`backend` is running and the preview URL already loads. The
 "preview must work before the first ask_human" rule is already met, so do not
 check `supervisorctl status`, curl a health endpoint, or restart anything at
 the start. The testing subagent should not either.
@@ -19,13 +19,13 @@ the start. The testing subagent should not either.
   ways at once: a **web preview** at the pod's preview URL, and an **Expo Go QR
   code** for phones.
 - **Backend**: FastAPI under uvicorn on port `8001` (program `backend`).
-- **MongoDB**: in-pod (program `mongodb`).
+- **Database**: Supabase Postgres, reached through `backend/pgdb.py` (`DATABASE_URL`).
 - The preview URL fronts both: `/api/*` goes to the backend on `8001`,
   everything else to Metro on `3000`.
 
 **Paths and env.** The app's `.env` holds `EXPO_PUBLIC_BACKEND_URL`, the public
 preview URL with no port and no trailing slash (see §4). `backend/.env` holds
-`MONGO_URL` and `DB_NAME`. The alias `@/*` points at the app dir root, not
+`DATABASE_URL` (Supabase Postgres). The alias `@/*` points at the app dir root, not
 `src/`: write `@/src/theme`, `@/src/utils/storage`. The backend interpreter is
 `/root/.venv/bin/python` (`python` on PATH). The package manager is yarn, at
 the version `packageManager` in `package.json` pins; never npm.
@@ -55,8 +55,7 @@ following §6 to §8 exactly.
   import it directly).
 - **Data/utils**: `@tanstack/react-query`, `date-fns`, `dayjs`.
 - **Dev**: `typescript`, `eslint` + `eslint-config-expo`, `expo-doctor`.
-- **Backend** (`backend/requirements.txt`): `fastapi`, `uvicorn`, `motor`,
-  `pymongo`, `pydantic` v2, `python-dotenv`, `requests`, `pandas`, `numpy`,
+- **Backend** (`backend/requirements.txt`): `fastapi`, `uvicorn`, `asyncpg`, `pydantic` v2, `python-dotenv`, `requests`, `pandas`, `numpy`,
   `python-multipart`, `boto3`, `typer`, `emergentintegrations`, `pytest` +
   `pytest-xdist`, and for auth `pyjwt`, `python-jose`, `passlib`, `bcrypt`,
   `cryptography`, `email-validator`.
@@ -83,9 +82,9 @@ transitively, add it yourself), `react-native-maps`, charts
 
 | Path | What it is |
 |---|---|
-| `backend/server.py` | FastAPI entry. Creates `app`, creates `api_router = APIRouter(prefix="/api")`, registers routes on the **router**, then `app.include_router(api_router)`. CORS open. Copy the `StatusCheck` route (string `uuid4` id). The Mongo `client`/`db` are built here, next to `INDEXES`, which `ensure_indexes()` builds in the background at startup. |
+| `backend/server.py` | FastAPI entry. Creates `app`, creates `api_router = APIRouter(prefix="/api")`, registers routes on the **router**, then `app.include_router(api_router)`. CORS open. Copy the `StatusCheck` route (string `uuid4` id). The `db` (PgDatabase) is built here, next to `INDEXES`, which `ensure_indexes()` builds in the background at startup. |
 | `backend/models/`, `backend/routers/` | Do not exist yet. Create them when `server.py` gets crowded: models per resource, one `APIRouter` per resource mounted with `api_router.include_router(...)` above the final include. |
-| `backend/.env` | `MONGO_URL`, `DB_NAME`; keep those values. Add new secrets below and read them with `os.environ`. |
+| `backend/.env` | `DATABASE_URL` (Supabase Postgres); keep this value. Add new secrets below and read them with `os.environ`. |
 | `backend/requirements.txt` | Add a pin for every package you install. |
 | `backend/pytest.ini` | Pinned for the testing subagent. Never edit. |
 | `frontend/app/_layout.tsx` | Root layout: `ErrorBoundary` → `QueryClientProvider` → `KeyboardProvider` → `<Stack screenOptions={{ headerShown: false }} />`, plus `LogBox.ignoreAllLogs(true)`. Keep all four when you rewrite it; add your groups (`(tabs)`, `(auth)`) and login gating inside the `Stack`. |
@@ -164,10 +163,10 @@ Backend details that bite:
   Every collection looked up by its string `id` gets the `id` unique index.
   `ensure_indexes()` builds them in the background and logs a failure instead
   of crashing, so never `await` it at startup or create indexes anywhere else.
-- **Everything is async**: `async def` handlers, `await` every motor call.
+- **Everything is async**: `async def` handlers, `await` every db call.
 - **Validation is automatic**: a body that does not match the model gets a
   `422` with `{"detail": [...]}` before your handler runs.
-- **Datetimes**: Mongo stores UTC but motor returns them with no timezone.
+- **Datetimes**: `pgdb` stores UTC and returns aware datetimes.
   Comparing one against `datetime.now(timezone.utc)` raises `TypeError` (a
   500). Store aware UTC (`datetime.now(timezone.utc)`, never `utcnow()`) and
   attach the timezone on read with `dt.replace(tzinfo=timezone.utc)`.
@@ -343,7 +342,6 @@ preview, and tell the user to trigger a build before testing.
 | Route on `app` instead of `api_router` | Lands outside `/api`; the ingress never forwards it from the phone. |
 | Sync handler on the backend | Blocks the whole server. `async def` + `await` everywhere. |
 | Raw Mongo doc in a response | `ObjectId` is not JSON → 500. Project `{"_id": 0}`. |
-| Naive datetime from motor | `TypeError` against an aware `now()`. Attach the timezone on read (§4). |
 | `strict: true` | Never loosen it; fix the type. `yarn lint` (`expo lint`) is useful but not a per-edit gate. |
 | File upload with `form.append(f, { uri, name, type })` | Works in the web preview, throws `Unsupported FormDataPart implementation` on every phone: the native global fetch is `expo/fetch`. `fetch(fileUri).blob()` fails on Android too. Always `uploadForm` from `@/src/utils/upload` (reads the file through `expo/fetch`, no extra package); never set `Content-Type`. |
 | Metro program is `expo` | `supervisorctl restart frontend` does nothing; there is no program by that name. |

@@ -1,6 +1,6 @@
 # expo
 
-A small starter for a mobile app with a backend: **FastAPI with MongoDB**
+A small starter for a mobile app with a backend: **FastAPI with Supabase (Postgres)**
 behind an **Expo + expo-router** app in strict TypeScript. The app runs as a
 web preview in the browser, in Expo Go on a phone, and as a native build.
 Nothing app-specific is built yet; it is a skeleton to build on.
@@ -12,11 +12,24 @@ Versions are not written down here. Every package is at whatever
 
 ```
 expo/
-  backend/   FastAPI + motor (async MongoDB) + Pydantic v2 — python, /root/.venv
+  backend/   FastAPI + asyncpg (Supabase Postgres, see pgdb.py) + Pydantic v2 — python, /root/.venv
   frontend/  Expo + expo-router (file-based routes under app/)
   memory/    test_credentials.md — logins the testing subagent reads
   tests/     backend pytest package
 ```
+
+## Database (Supabase)
+
+The backend talks to Supabase Postgres through `backend/pgdb.py`, a small async
+layer that keeps the Mongo-style calls (`db.clients.find_one(...)`, `$set`,
+`$push`, ...) and stores each collection as a table `(seq, doc jsonb)`.
+
+1. In Supabase open **Connect** and copy the **Session pooler** (or Transaction pooler) connection string.
+2. Put it in `backend/.env` as `DATABASE_URL=...` (see `backend/.env.example`).
+3. Start the backend. Tables, indexes and Row Level Security are created automatically
+   on first start (`supabase/schema.sql` has the same SQL if you prefer to run it by hand).
+
+`MONGO_URL` and `DB_NAME` are no longer used.
 
 ## Running
 
@@ -57,25 +70,24 @@ dependencies come from `backend/requirements.txt`.
   body and one for the response (`StatusCheckCreate`, `StatusCheck`), an
   `async def` handler decorated with
   `@api_router.post("/status", response_model=StatusCheck)`, and an awaited
-  motor call inside. FastAPI validates the body before your handler runs; a bad
+  database call inside. FastAPI validates the body before your handler runs; a bad
   body gets an automatic `422` with `{"detail": [...]}`.
 - **Growing.** When `server.py` gets crowded, move models to `backend/models/`
   and routes to `backend/routers/`, one module per resource, each exporting an
   `APIRouter` that `server.py` mounts with `api_router.include_router(...)`.
-- **MongoDB.** `server.py` creates `client = AsyncIOMotorClient(MONGO_URL)` and
-  `db = client[DB_NAME]`; routers import `db` from there (or from
-  `backend/lib/db.py` once you split files). Collections are attributes:
+- **Database (Supabase Postgres).** `server.py` creates
+  `db = PgDatabase(DATABASE_URL)` (from `backend/pgdb.py`); routers import `db`
+  from there. Collections are attributes with the same Mongo-style API:
   `await db.status_checks.find({}, {"_id": 0}).sort("timestamp", -1).limit(limit).to_list(limit)`.
-  Every query's index goes in `INDEXES` next to `db`. Motor connects
-  lazily, so importing `server` never waits on Mongo.
+  Every collection is a table `(seq, doc jsonb)`; tables and the indexes in
+  `INDEXES` are created at startup. The pool connects in the startup hook.
 - **Ids.** Documents use a string `id` from `uuid4`, not `ObjectId`, which
   cannot be turned into JSON. Keep the `uuid4` default-factory pattern and
   leave `_id` out of every response.
-- **Config.** `backend/.env` holds `MONGO_URL` and `DB_NAME`, loaded with
-  `python-dotenv`. Mongo runs in the pod, so `MONGO_URL` is `localhost`. Add
-  new secrets here and read them with `os.environ`.
+- **Config.** `backend/.env` holds `DATABASE_URL` (the Supabase connection
+  string), loaded with `python-dotenv`. Add new secrets here and read them with `os.environ`.
 - **Dates.** Store aware UTC (`datetime.now(timezone.utc)`, never `utcnow()`);
-  motor returns datetimes without a timezone, so attach one before comparing.
+  `pgdb` returns datetimes with a UTC timezone.
 - **Quick check.** `cd /app/backend && python -c 'import server'` catches
   syntax and import errors without waiting for the supervisor log.
 
@@ -175,7 +187,7 @@ In the Emergent pod this template runs under supervisord; these override the
 local-run notes above.
 
 - Programs: `expo` (Metro, `/app/frontend`), `backend` (uvicorn,
-  `/app/backend`), `mongodb`. After changing
+  `/app/backend`). After changing
   `.env` or `app.json`, or installing a dependency, restart and wait:
 
   ```bash
@@ -190,7 +202,7 @@ local-run notes above.
 - In a browser, open the preview URL. On a phone,
   scan the Expo Go QR code. The backend answers on `8001` directly, or through
   the preview URL under `/api`.
-- Mongo runs in the pod (`mongod --bind_ip_all`); `MONGO_URL` is `localhost`.
+- The database is Supabase (hosted); set `DATABASE_URL` in `backend/.env`.
 - Both servers reload on code edits (Fast Refresh, uvicorn `--reload`), so
   normal iteration needs no restart. You still restart after `.env`,
   `app.json` or package changes, and always restart Metro before handing the

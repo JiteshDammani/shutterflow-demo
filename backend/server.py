@@ -5,6 +5,8 @@ from the app). Monetary values are stored as floats rounded to 2 decimals.
 Dates are stored as "YYYY-MM-DD" strings, times as "HH:MM" (studio local time).
 """
 import asyncio
+import copy
+import time
 import logging
 import os
 import re
@@ -18,38 +20,19 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
-from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field, field_validator
-from pymongo import ASCENDING, IndexModel, ReturnDocument
 from starlette.middleware.cors import CORSMiddleware
+
+import pg
+from pg import ReturnDocument
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
-client = AsyncIOMotorClient(os.environ["MONGO_URL"])
-db = client[os.environ["DB_NAME"]]
+db = pg.db  # Supabase Postgres (schema "shutterflow"), see pg.py
 EMERGENT_SESSION_URL = "https://api.emergent.sh/auth/v1/env/oauth/session-data"
 logger = logging.getLogger("shutterflow")
 
-INDEXES: Dict[str, List[IndexModel]] = {
-    "users": [IndexModel([("email", ASCENDING)], name="email", unique=True),
-              IndexModel([("user_id", ASCENDING)], name="user_id", unique=True)],
-    "user_sessions": [IndexModel([("session_token", ASCENDING)], name="token", unique=True),
-                      IndexModel([("user_id", ASCENDING)], name="uid"),
-                      IndexModel([("expires_at", ASCENDING)], name="ttl", expireAfterSeconds=0)],
-    "clients": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("phone_key", ASCENDING)], name="phone")],
-    "quotations": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("client_id", ASCENDING)], name="cid")],
-    "bookings": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("event_date", ASCENDING)], name="date"),
-                 IndexModel([("client_id", ASCENDING)], name="cid")],
-    "assignments": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("booking_id", ASCENDING)], name="bid"),
-                    IndexModel([("member_id", ASCENDING)], name="mid")],
-    "team_members": [IndexModel([("id", ASCENDING)], name="id", unique=True)],
-    "client_payments": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("booking_id", ASCENDING)], name="bid")],
-    "team_payments": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("assignment_id", ASCENDING)], name="aid")],
-    "expenses": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("booking_id", ASCENDING)], name="bid")],
-    "deliverables": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("booking_id", ASCENDING)], name="bid")],
-    "activities": [IndexModel([("booking_id", ASCENDING)], name="bid"), IndexModel([("client_id", ASCENDING)], name="cid")],
-}
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "studio_name": "ShutterFlow Studio", "tagline": "Photography & Cinematography", "logo": "",
@@ -107,7 +90,8 @@ SETTING_LIST_KEYS = ["capacity_statuses", "booking_statuses", "inactive_booking_
 app = FastAPI()
 api = APIRouter(prefix="/api")
 capacity_lock = asyncio.Lock()  # single-process server: serialises capacity & assignment checks with the write
-assign_lock = asyncio.Lock()
+assign_lock = capacity_lock  # one scheduling lock: reschedules and new assignments can't interleave
+payment_lock = asyncio.Lock()  # balance check + insert of a payment happen atomically
 
 
 @app.get("/health", include_in_schema=False)
@@ -171,12 +155,20 @@ def phone_key(p: Optional[str]) -> str:
     return d[-10:] if len(d) >= 10 else d
 
 
+_SETTINGS_CACHE: Dict[str, Any] = {"at": 0.0, "v": None}
+_SESSION_CACHE: Dict[str, Any] = {}
+CACHE_SECONDS = 20  # short cache: the database is remote, every query is a network round trip
+
+
 async def get_settings() -> Dict[str, Any]:
+    if _SETTINGS_CACHE["v"] is not None and time.monotonic() - _SETTINGS_CACHE["at"] < CACHE_SECONDS:
+        return copy.deepcopy(_SETTINGS_CACHE["v"])
     doc = await db.settings.find_one({"key": "main"}, {"_id": 0})
     merged = {**DEFAULT_SETTINGS, **((doc or {}).get("data") or {})}
     merged["templates"] = {**DEFAULT_SETTINGS["templates"], **(merged.get("templates") or {})}
     merged["reminders"] = {**DEFAULT_SETTINGS["reminders"], **(merged.get("reminders") or {})}
-    return merged
+    _SETTINGS_CACHE.update(at=time.monotonic(), v=merged)
+    return copy.deepcopy(merged)
 
 
 def fmt_money(v: float, s: Dict[str, Any]) -> str:
@@ -224,6 +216,9 @@ async def current_user(request: Request) -> dict:
     token = auth[7:] if auth.startswith("Bearer ") else None
     if not token:
         err(401, "Not authenticated", "auth")
+    hit = _SESSION_CACHE.get(token)
+    if hit and time.monotonic() - hit[0] < CACHE_SECONDS:
+        return dict(hit[1])
     sess = await db.user_sessions.find_one({"session_token": token}, {"_id": 0})
     if not sess:
         err(401, "Session invalid", "auth")
@@ -235,6 +230,7 @@ async def current_user(request: Request) -> dict:
     user = await db.users.find_one({"user_id": sess["user_id"]}, {"_id": 0})
     if not user:
         err(401, "User not found", "auth")
+    _SESSION_CACHE[token] = (time.monotonic(), dict(user))
     return user
 
 
@@ -292,6 +288,7 @@ async def auth_session(body: SessionIn):
         await db.users.insert_one({"user_id": user_id, "email": email, "name": data.get("name"), "picture": data.get("picture"),
                                    "role": role, "created_at": now_iso()})
     token = data["session_token"]
+    await db.user_sessions.delete_many({"expires_at": {"$lt": datetime.now(timezone.utc)}})
     await db.user_sessions.insert_one({"session_token": token, "user_id": user_id, "created_at": datetime.now(timezone.utc),
                                        "expires_at": datetime.now(timezone.utc) + timedelta(days=7)})
     user = await db.users.find_one({"user_id": user_id}, {"_id": 0})
@@ -305,6 +302,7 @@ async def auth_me(user: dict = Depends(current_user)):
         if role != user.get("role"):
             await db.users.update_one({"user_id": user["user_id"]}, {"$set": {"role": role}})
             user["role"] = role
+            _SESSION_CACHE.clear()
     return user
 
 
@@ -313,6 +311,7 @@ async def auth_logout(request: Request):
     auth = request.headers.get("Authorization", "")
     if auth.startswith("Bearer "):
         await db.user_sessions.delete_one({"session_token": auth[7:]})
+        _SESSION_CACHE.pop(auth[7:], None)
     return {"ok": True}
 
 
@@ -361,6 +360,8 @@ async def write_settings(body: Dict[str, Any], user: dict = Depends(owner_user))
         err(422, "Logo image is too large; choose a smaller image", "validation")
     s.pop("_id", None)
     await db.settings.update_one({"key": "main"}, {"$set": {"data": s}}, upsert=True)
+    _SETTINGS_CACHE["v"] = None
+    _SESSION_CACHE.clear()
     await log_activity(user, "Settings updated", ", ".join(body.keys()), entity_type="settings")
     return s
 
@@ -709,10 +710,11 @@ async def get_capacity(event_date: str, exclude_id: Optional[str] = None, user: 
 
 async def finance_for(bookings: List[dict]) -> Dict[str, dict]:
     ids = [b["id"] for b in bookings]
-    pays = await db.client_payments.find({"booking_id": {"$in": ids}, "voided": {"$ne": True}}, {"_id": 0, "booking_id": 1, "amount": 1}).to_list(10000)
-    asg = await db.assignments.find({"booking_id": {"$in": ids}}, {"_id": 0}).to_list(10000)
-    tps = await db.team_payments.find({"booking_id": {"$in": ids}, "voided": {"$ne": True}}, {"_id": 0, "booking_id": 1, "amount": 1}).to_list(10000)
-    exps = await db.expenses.find({"booking_id": {"$in": ids}}, {"_id": 0, "booking_id": 1, "amount": 1}).to_list(10000)
+    pays, asg, tps, exps = await asyncio.gather(
+        db.client_payments.find({"booking_id": {"$in": ids}, "voided": {"$ne": True}}, {"_id": 0, "booking_id": 1, "amount": 1}).to_list(10000),
+        db.assignments.find({"booking_id": {"$in": ids}}, {"_id": 0}).to_list(10000),
+        db.team_payments.find({"booking_id": {"$in": ids}, "voided": {"$ne": True}}, {"_id": 0, "booking_id": 1, "amount": 1}).to_list(10000),
+        db.expenses.find({"booking_id": {"$in": ids}}, {"_id": 0, "booking_id": 1, "amount": 1}).to_list(10000))
     out = {}
     for b in bookings:
         bid = b["id"]
@@ -733,8 +735,11 @@ async def enrich_bookings(bookings: List[dict], owner: bool) -> List[dict]:
         return []
     s = await get_settings()
     ids = [b["id"] for b in bookings]
-    asg = await db.assignments.find({"booking_id": {"$in": ids}}, {"_id": 0}).to_list(10000)
-    fin = await finance_for(bookings) if owner else {}
+
+    async def nothing():
+        return {}
+    asg, fin = await asyncio.gather(db.assignments.find({"booking_id": {"$in": ids}}, {"_id": 0}).to_list(10000),
+                                    finance_for(bookings) if owner else nothing())
     for b in bookings:
         b["is_inactive"] = b["status"] in s["inactive_booking_statuses"]
         b["team"] = [{"member_name": a["member_name"], "role": a["role"], "member_id": a["member_id"]} for a in asg if a["booking_id"] == b["id"]]
@@ -887,8 +892,13 @@ async def get_booking(bid: str, user: dict = Depends(active_user)):
         err(404, "Booking not found", "not_found")
     owner = user["role"] == "owner"
     b = (await enrich_bookings([b], owner))[0]
-    asg = await db.assignments.find({"booking_id": bid}, {"_id": 0}).to_list(100)
-    tps = await db.team_payments.find({"booking_id": bid}, {"_id": 0}).sort("date", 1).to_list(1000)
+    asg, tps, dls, acts, pays, exps = await asyncio.gather(
+        db.assignments.find({"booking_id": bid}, {"_id": 0}).to_list(100),
+        db.team_payments.find({"booking_id": bid}, {"_id": 0}).sort("date", 1).to_list(1000),
+        db.deliverables.find({"booking_id": bid}, {"_id": 0}).sort("created_at", 1).to_list(100),
+        db.activities.find({"booking_id": bid}, {"_id": 0}).sort("at", -1).to_list(200),
+        db.client_payments.find({"booking_id": bid}, {"_id": 0}).sort([("date", 1), ("created_at", 1)]).to_list(1000),
+        db.expenses.find({"booking_id": bid}, {"_id": 0}).sort("date", 1).to_list(1000))
     for a in asg:
         paid = money(sum(p["amount"] for p in tps if p["assignment_id"] == a["id"] and not p.get("voided")))
         a.update({"paid": paid, "pending": money(a["rate"] - paid),
@@ -898,11 +908,9 @@ async def get_booking(bid: str, user: dict = Depends(active_user)):
             for k in ("rate", "paid", "pending", "payments", "payment_status"):
                 a.pop(k, None)
     out = {"booking": b, "assignments": asg,
-           "deliverables": await db.deliverables.find({"booking_id": bid}, {"_id": 0}).sort("created_at", 1).to_list(100),
-           "activities": visible_activities(await db.activities.find({"booking_id": bid}, {"_id": 0}).sort("at", -1).to_list(200), owner)}
+           "deliverables": dls, "activities": visible_activities(acts, owner)}
     if owner:
-        out["payments"] = await db.client_payments.find({"booking_id": bid}, {"_id": 0}).sort([("date", 1), ("created_at", 1)]).to_list(1000)
-        out["expenses"] = await db.expenses.find({"booking_id": bid}, {"_id": 0}).sort("date", 1).to_list(1000)
+        out["payments"], out["expenses"] = pays, exps
     return out
 
 
@@ -996,21 +1004,32 @@ async def get_member(mid: str, user: dict = Depends(active_user)):
     return out
 
 
-async def member_conflicts(mid: str, event_date: str, start: str, end: str, s: dict, exclude_booking: Optional[str] = None) -> List[dict]:
-    buf = int(s["assignment_buffer_minutes"])
-    f: Dict[str, Any] = {"member_id": mid, "event_date": event_date}
-    if exclude_booking:
-        f["booking_id"] = {"$ne": exclude_booking}
+async def busy_slots(event_date: str, s: dict, member_id: Optional[str] = None, exclude_booking: Optional[str] = None) -> List[dict]:
+    """All active-booking assignment slots on a date (2 queries regardless of team size)."""
+    f: Dict[str, Any] = {"event_date": event_date}
+    if member_id:
+        f["member_id"] = member_id
+    asg = [a for a in await db.assignments.find(f, {"_id": 0}).to_list(5000) if a["booking_id"] != exclude_booking]
+    if not asg:
+        return []
+    bks = {b["id"]: b for b in await db.bookings.find({"id": {"$in": list({a["booking_id"] for a in asg})}}, {"_id": 0}).to_list(5000)}
     out = []
-    for a in await db.assignments.find(f, {"_id": 0}).to_list(100):
-        b = await db.bookings.find_one({"id": a["booking_id"]}, {"_id": 0})
-        if not b or b["status"] in s["inactive_booking_statuses"]:
-            continue
-        a_start = mins(a.get("reporting_time") or b["start_time"])
-        if mins(start) < mins(b["end_time"]) + buf and a_start < mins(end) + buf:
-            out.append({"booking_id": b["id"], "client_name": b["client_name"], "start_time": a.get("reporting_time") or b["start_time"],
-                        "end_time": b["end_time"], "role": a["role"]})
+    for a in asg:
+        b = bks.get(a["booking_id"])
+        if b and b["status"] not in s["inactive_booking_statuses"]:
+            out.append({"member_id": a["member_id"], "booking_id": b["id"], "client_name": b["client_name"],
+                        "start_time": a.get("reporting_time") or b["start_time"], "end_time": b["end_time"], "role": a["role"]})
     return out
+
+
+def overlapping(slots: List[dict], mid: str, start: str, end: str, s: dict) -> List[dict]:
+    buf = int(s["assignment_buffer_minutes"])
+    return [{k: v for k, v in x.items() if k != "member_id"} for x in slots
+            if x["member_id"] == mid and mins(start) < mins(x["end_time"]) + buf and mins(x["start_time"]) < mins(end) + buf]
+
+
+async def member_conflicts(mid: str, event_date: str, start: str, end: str, s: dict, exclude_booking: Optional[str] = None) -> List[dict]:
+    return overlapping(await busy_slots(event_date, s, mid, exclude_booking), mid, start, end, s)
 
 
 @api.get("/bookings/{bid}/availability")
@@ -1020,11 +1039,14 @@ async def availability(bid: str, user: dict = Depends(active_user)):
     if not b:
         err(404, "Booking not found", "not_found")
     out = []
-    for m in await db.team_members.find({"active": True}, {"_id": 0}).sort("name", 1).to_list(1000):
-        assigned_here = await db.assignments.find_one({"booking_id": bid, "member_id": m["id"]}, {"_id": 0})
-        conf = await member_conflicts(m["id"], b["event_date"], b["start_time"], b["end_time"], s, exclude_booking=bid)
-        same_day = await db.assignments.count_documents({"member_id": m["id"], "event_date": b["event_date"], "booking_id": {"$ne": bid}})
-        status = "assigned" if assigned_here else ("conflict" if conf else ("booked_same_day" if same_day else "available"))
+    members, slots, here = await asyncio.gather(db.team_members.find({"active": True}, {"_id": 0}).sort("name", 1).to_list(1000),
+                                                busy_slots(b["event_date"], s, exclude_booking=bid),
+                                                db.assignments.find({"booking_id": bid}, {"_id": 0}).to_list(500))
+    here_ids = {a["member_id"] for a in here}
+    for m in members:
+        conf = overlapping(slots, m["id"], b["start_time"], b["end_time"], s)
+        same_day = any(x["member_id"] == m["id"] for x in slots)
+        status = "assigned" if m["id"] in here_ids else ("conflict" if conf else ("booked_same_day" if same_day else "available"))
         if user["role"] != "owner":
             m.pop("default_rates", None)
         out.append({"member": m, "status": status, "conflicts": conf})
@@ -1036,11 +1058,10 @@ async def team_availability(event_date: str, start: Optional[str] = None, end: O
     s = await get_settings()
     check_date(event_date, required=True)
     out = []
-    for m in await db.team_members.find({"active": True}, {"_id": 0, "default_rates": 0}).sort("name", 1).to_list(1000):
-        if start and end:
-            busy = await member_conflicts(m["id"], event_date, start, end, s)
-        else:
-            busy = await member_conflicts(m["id"], event_date, "00:00", "23:59", s)
+    members, slots = await asyncio.gather(db.team_members.find({"active": True}, {"_id": 0, "default_rates": 0}).sort("name", 1).to_list(1000),
+                                          busy_slots(event_date, s))
+    for m in members:
+        busy = overlapping(slots, m["id"], start or "00:00", end or "23:59", s)
         out.append({"member": m, "status": "busy" if busy else "available", "bookings": busy})
     return out
 
@@ -1109,14 +1130,19 @@ async def update_assignment(aid: str, body: AssignUpdate, user: dict = Depends(o
     check_time(body.reporting_time, "Reporting time")
     if body.rate < 0:
         err(422, "Rate cannot be negative", "validation")
-    paid = money(sum(p["amount"] for p in await db.team_payments.find({"assignment_id": aid, "voided": {"$ne": True}}).to_list(1000)))
+    await payment_lock.acquire()
+    try:
+        paid = money(sum(p["amount"] for p in await db.team_payments.find({"assignment_id": aid, "voided": {"$ne": True}}).to_list(1000)))
+    finally:
+        payment_lock.release()
     if body.rate < paid and not s["allow_team_overpayment"]:
         err(422, f"Rate cannot be below the amount already paid ({fmt_money(paid, s)})", "validation")
-    if body.reporting_time:
-        conf = await member_conflicts(a["member_id"], b["event_date"], body.reporting_time, b["end_time"], s, exclude_booking=b["id"])
-        if conf:
-            err(409, f"New reporting time conflicts with {conf[0]['client_name']}", "assignment_conflict")
-    await db.assignments.update_one({"id": aid}, {"$set": body.model_dump()})
+    async with assign_lock:
+        if body.reporting_time:
+            conf = await member_conflicts(a["member_id"], b["event_date"], body.reporting_time, b["end_time"], s, exclude_booking=b["id"])
+            if conf:
+                err(409, f"New reporting time conflicts with {conf[0]['client_name']}", "assignment_conflict")
+        await db.assignments.update_one({"id": aid}, {"$set": body.model_dump()})
     await log_activity(user, "Assignment updated", f"{a['member_name']}: rate {fmt_money(a['rate'], s)} → {fmt_money(body.rate, s)}",
                        booking_id=a["booking_id"], client_id=b["client_id"], entity_type="assignment")
     return await db.assignments.find_one({"id": aid}, {"_id": 0})
@@ -1127,8 +1153,8 @@ async def delete_assignment(aid: str, user: dict = Depends(owner_user)):
     a = await db.assignments.find_one({"id": aid}, {"_id": 0})
     if not a:
         err(404, "Assignment not found", "not_found")
-    if await db.team_payments.count_documents({"assignment_id": aid, "voided": {"$ne": True}}):
-        err(409, "Payments are recorded for this assignment. Void them first to keep the ledger consistent.", "has_payments")
+    if await db.team_payments.count_documents({"assignment_id": aid}):
+        err(409, "Payments (including voided ones) are recorded for this assignment, so it is kept for the ledger. Set its rate to what was paid instead.", "has_payments")
     await db.assignments.delete_one({"id": aid})
     await log_activity(user, "Team member removed", f"{a['member_name']} ({a['role']})", booking_id=a["booking_id"], entity_type="assignment")
     return {"ok": True}
@@ -1150,7 +1176,7 @@ async def validate_payment(p: PaymentIn, s: dict):
     if p.date > (date.today() + timedelta(days=1)).isoformat():
         err(422, "Payment date cannot be in the future", "validation")
     if p.mode not in s["payment_modes"]:
-        err(422, "Select a payment mode from Settings", "validation")
+        err(422, "Choose a payment mode (list is in Settings)", "validation")
 
 
 @api.post("/bookings/{bid}/payments")
@@ -1160,12 +1186,13 @@ async def add_payment(bid: str, p: PaymentIn, user: dict = Depends(owner_user)):
     b = await db.bookings.find_one({"id": bid}, {"_id": 0})
     if not b:
         err(404, "Booking not found", "not_found")
-    fin = (await finance_for([b]))[bid]
-    if money(fin["received"] + p.amount) > fin["total"] and not s["allow_overpayment"]:
-        err(422, f"This exceeds the balance of {fmt_money(fin['balance'], s)}. Overpayment is disabled in Settings.", "overpayment")
-    doc = {"id": new_id("pay"), "booking_id": bid, "client_id": b["client_id"], **p.model_dump(), "amount": money(p.amount),
-           "voided": False, "created_at": now_iso(), "created_by": user["email"]}
-    await db.client_payments.insert_one(doc)
+    async with payment_lock:
+        fin = (await finance_for([b]))[bid]
+        if money(fin["received"] + p.amount) > fin["total"] and not s["allow_overpayment"]:
+            err(422, f"This exceeds the balance of {fmt_money(fin['balance'], s)}. Overpayment is disabled in Settings.", "overpayment")
+        doc = {"id": new_id("pay"), "booking_id": bid, "client_id": b["client_id"], **p.model_dump(), "amount": money(p.amount),
+               "voided": False, "created_at": now_iso(), "created_by": user["email"]}
+        await db.client_payments.insert_one(doc)
     doc.pop("_id", None)
     await log_activity(user, "Payment received", f"{fmt_money(p.amount, s)} via {p.mode}", booking_id=bid, client_id=b["client_id"], entity_type="payment")
     return {"payment": doc, "finance": (await finance_for([b]))[bid]}
@@ -1195,12 +1222,13 @@ async def add_team_payment(aid: str, p: PaymentIn, user: dict = Depends(owner_us
     a = await db.assignments.find_one({"id": aid}, {"_id": 0})
     if not a:
         err(404, "Assignment not found", "not_found")
-    paid = money(sum(x["amount"] for x in await db.team_payments.find({"assignment_id": aid, "voided": {"$ne": True}}).to_list(1000)))
-    if money(paid + p.amount) > a["rate"] and not s["allow_team_overpayment"]:
-        err(422, f"This exceeds the pending amount of {fmt_money(a['rate'] - paid, s)} for {a['member_name']}.", "overpayment")
-    doc = {"id": new_id("tpy"), "assignment_id": aid, "member_id": a["member_id"], "member_name": a["member_name"], "booking_id": a["booking_id"],
-           **p.model_dump(), "amount": money(p.amount), "voided": False, "created_at": now_iso()}
-    await db.team_payments.insert_one(doc)
+    async with payment_lock:
+        paid = money(sum(x["amount"] for x in await db.team_payments.find({"assignment_id": aid, "voided": {"$ne": True}}).to_list(1000)))
+        if money(paid + p.amount) > a["rate"] and not s["allow_team_overpayment"]:
+            err(422, f"This exceeds the pending amount of {fmt_money(a['rate'] - paid, s)} for {a['member_name']}.", "overpayment")
+        doc = {"id": new_id("tpy"), "assignment_id": aid, "member_id": a["member_id"], "member_name": a["member_name"], "booking_id": a["booking_id"],
+               **p.model_dump(), "amount": money(p.amount), "voided": False, "created_at": now_iso()}
+        await db.team_payments.insert_one(doc)
     doc.pop("_id", None)
     await log_activity(user, "Team payment made", f"{fmt_money(p.amount, s)} to {a['member_name']}", booking_id=a["booking_id"], entity_type="team_payment")
     return doc
@@ -1503,31 +1531,35 @@ async def dashboard(user: dict = Depends(active_user)):
     today = date.today().isoformat()
     week = (date.today() + timedelta(days=14)).isoformat()
     inactive = s["inactive_booking_statuses"]
-    up = await db.bookings.find({"event_date": {"$gte": today, "$lte": week}, "status": {"$nin": inactive}}, {"_id": 0}).sort(
-        [("event_date", 1), ("start_time", 1)]).to_list(200)
-    up = await enrich_bookings(up, owner)
     lead0 = s["lead_statuses"][:2]
+
+    async def none():
+        return None
+    up, new_clients, confirmed, cap, members, slots, past, quotes, allb, pays = await asyncio.gather(
+        db.bookings.find({"event_date": {"$gte": today, "$lte": week}, "status": {"$nin": inactive}}, {"_id": 0}).sort([("event_date", 1), ("start_time", 1)]).to_list(200),
+        db.clients.find({"status": {"$in": lead0}, "archived": {"$ne": True}}, {"_id": 0}).sort("created_at", -1).to_list(10),
+        db.bookings.count_documents({"event_date": {"$gte": today}, "status": {"$in": s["capacity_statuses"]}}),
+        capacity_state(today, s),
+        db.team_members.find({"active": True}, {"_id": 0, "default_rates": 0}).to_list(500),
+        busy_slots(today, s),
+        db.bookings.find({"event_date": {"$lt": today}, "status": {"$nin": inactive}}, {"_id": 0, "id": 1, "client_name": 1, "event_type": 1, "event_date": 1}).to_list(2000),
+        db.quotations.find({"status": s["quote_sent_status"], "booking_id": None}, {"_id": 0, "revisions": 0}).sort("created_at", -1).to_list(10) if owner else none(),
+        db.bookings.find({"status": {"$nin": inactive}}, {"_id": 0}).to_list(5000) if owner else none(),
+        db.client_payments.find({"voided": {"$ne": True}, "date": {"$regex": f"^{today[:7]}"}}, {"_id": 0, "amount": 1}).to_list(10000) if owner else none())
+    up, dls, fin = await asyncio.gather(
+        enrich_bookings(up, owner),
+        db.deliverables.find({"booking_id": {"$in": [b["id"] for b in past]}}, {"_id": 0, "booking_id": 1, "stage": 1}).to_list(5000),
+        finance_for(allb) if owner and allb else none())
     out = {"today": [b for b in up if b["event_date"] == today], "upcoming": [b for b in up if b["event_date"] > today][:10],
-           "new_clients": await db.clients.find({"status": {"$in": lead0}, "archived": {"$ne": True}}, {"_id": 0}).sort("created_at", -1).to_list(10),
-           "missing_team": [b for b in up if not b["team"]],
+           "new_clients": new_clients, "missing_team": [b for b in up if not b["team"]],
            "incomplete_prep": [b for b in up if b["prep_total"] and b["prep_done"] < b["prep_total"]],
-           "confirmed_upcoming": await db.bookings.count_documents({"event_date": {"$gte": today}, "status": {"$in": s["capacity_statuses"]}}),
-           "capacity_today": await capacity_state(today, s)}
-    avail = []
-    for m in await db.team_members.find({"active": True}, {"_id": 0, "default_rates": 0}).to_list(500):
-        busy = await member_conflicts(m["id"], today, "00:00", "23:59", s)
-        avail.append({"id": m["id"], "name": m["name"], "roles": m["roles"], "busy": bool(busy)})
-    out["team_today"] = avail
-    past = await db.bookings.find({"event_date": {"$lt": today}, "status": {"$nin": inactive}}, {"_id": 0, "id": 1, "client_name": 1, "event_type": 1, "event_date": 1}).to_list(2000)
-    dls = await db.deliverables.find({"booking_id": {"$in": [b["id"] for b in past]}}, {"_id": 0, "booking_id": 1, "stage": 1}).to_list(5000)
+           "confirmed_upcoming": confirmed, "capacity_today": cap,
+           "team_today": [{"id": m["id"], "name": m["name"], "roles": m["roles"], "busy": any(x["member_id"] == m["id"] for x in slots)} for m in members]}
     out["pending_delivery"] = [b for b in past if not any(d["booking_id"] == b["id"] for d in dls) or
                                any(d["booking_id"] == b["id"] and d["stage"] != s["deliverable_final_stage"] for d in dls)][:10]
     if owner:
-        out["quotes_awaiting"] = await db.quotations.find({"status": s["quote_sent_status"], "booking_id": None}, {"_id": 0, "revisions": 0}).sort("created_at", -1).to_list(10)
-        allb = await db.bookings.find({"status": {"$nin": inactive}}, {"_id": 0}).to_list(5000)
-        fin = await finance_for(allb)
-        month = today[:7]
-        pays = await db.client_payments.find({"voided": {"$ne": True}, "date": {"$regex": f"^{month}"}}, {"_id": 0, "amount": 1}).to_list(10000)
+        fin = fin or {}
+        out["quotes_awaiting"] = quotes
         out["money"] = {"received_this_month": money(sum(p["amount"] for p in pays)),
                         "client_pending": money(sum(f["balance"] for f in fin.values())),
                         "team_due": money(sum(f["team_pending"] for f in fin.values())),
@@ -1600,7 +1632,15 @@ async def reports(start: str, end: str, event_type: str = "", user: dict = Depen
     if event_type:
         f["event_type"] = event_type
     bks = await db.bookings.find(f, {"_id": 0}).sort("event_date", 1).to_list(5000)
-    fin = await finance_for(bks)
+
+    async def no_fin():
+        return {}
+    fin, quotes, pays, tpays, exps = await asyncio.gather(
+        finance_for(bks) if bks else no_fin(),
+        db.quotations.find({"created_at": {"$gte": start, "$lte": end + "T23:59:59"}}, {"_id": 0, "total": 1, "status": 1}).to_list(5000),
+        db.client_payments.find({"voided": {"$ne": True}, "date": {"$gte": start, "$lte": end}}, {"_id": 0, "amount": 1}).to_list(10000),
+        db.team_payments.find({"voided": {"$ne": True}, "date": {"$gte": start, "$lte": end}}, {"_id": 0, "amount": 1}).to_list(10000),
+        db.expenses.find({"date": {"$gte": start, "$lte": end}}, {"_id": 0, "amount": 1, "category": 1}).to_list(10000))
     inactive = s["inactive_booking_statuses"]
     active = [b for b in bks if b["status"] not in inactive]
 
@@ -1610,10 +1650,6 @@ async def reports(start: str, end: str, event_type: str = "", user: dict = Depen
             g[key(b)] = g.get(key(b), 0) + 1
         return [{"label": k, "count": v} for k, v in sorted(g.items())]
     af = [fin[b["id"]] for b in active]
-    quotes = await db.quotations.find({"created_at": {"$gte": start, "$lte": end + "T23:59:59"}}, {"_id": 0, "total": 1, "status": 1}).to_list(5000)
-    pays = await db.client_payments.find({"voided": {"$ne": True}, "date": {"$gte": start, "$lte": end}}, {"_id": 0, "amount": 1}).to_list(10000)
-    tpays = await db.team_payments.find({"voided": {"$ne": True}, "date": {"$gte": start, "$lte": end}}, {"_id": 0, "amount": 1}).to_list(10000)
-    exps = await db.expenses.find({"date": {"$gte": start, "$lte": end}}, {"_id": 0, "amount": 1, "category": 1}).to_list(10000)
     exp_cat: Dict[str, float] = {}
     for e in exps:
         exp_cat[e["category"]] = money(exp_cat.get(e["category"], 0) + e["amount"])
@@ -1683,23 +1719,11 @@ async def http_exc(request: Request, exc: HTTPException):
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 
 
-async def ensure_indexes():
-    for coll, models in INDEXES.items():
-        for m in models:
-            try:
-                await db[coll].create_indexes([m])
-            except Exception as exc:  # never block boot on an index
-                logger.error("ensure_indexes(%s.%s): %s", coll, m.document["name"], exc)
-
-
 @app.on_event("startup")
 async def startup():
-    app.state.index_task = asyncio.create_task(ensure_indexes())
+    await pg.connect()
 
 
 @app.on_event("shutdown")
 async def shutdown():
-    app.state.index_task.cancel()
-    with suppress(asyncio.CancelledError):
-        await app.state.index_task
-    client.close()
+    await pg.close()

@@ -44,7 +44,7 @@ export default function QuoteDetail() {
       <Card>
         <Row label="Client" value={`${d.client_name} · ${d.client_phone}`} />
         <Row label="Event" value={`${d.event_type} · ${fmtDate(d.event_date, true)}`} />
-        <Row label="Time" value={`${fmtTime(d.start_time)} – ${fmtTime(d.end_time)}`} />
+        <Row label="Time" value={d.start_time ? `${fmtTime(d.start_time)} – ${fmtTime(d.end_time)}` : "Not set yet"} />
         <Row label="Venue" value={d.venue || "—"} />
         {d.details ? <T v="caption">{d.details}</T> : null}
       </Card>

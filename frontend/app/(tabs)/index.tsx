@@ -126,7 +126,7 @@ function Stat({ label, value, sub, testID }: { label: string; value: string; sub
   return (
     <View style={s.stat}>
       <T v="caption" color={colors.borderStrong}>{label}</T>
-      <Text testID={testID} style={{ fontFamily: fonts.heavy, fontSize: 18, color: colors.accent }} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.6}>{value}</Text>
+      <Text testID={testID} style={{ fontFamily: fonts.heavy, fontSize: value.length > 9 ? 14 : 18, color: colors.accent }} numberOfLines={2}>{value}</Text>
       <T v="caption" color={colors.muted}>{sub}</T>
     </View>
   );

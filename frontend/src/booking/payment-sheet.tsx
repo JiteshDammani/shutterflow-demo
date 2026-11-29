@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { View } from "react-native";
 
 import { mutate } from "@/src/api";
@@ -13,9 +13,11 @@ export function PaymentSheet({ visible, onClose, path, title, balanceLabel, onSa
   const { toast } = useFeedback();
   const [v, setV] = useState({ amount: "", date: todayISO(), mode: "", reference: "", notes: "" });
   const [saving, setSaving] = useState(false);
+  useEffect(() => { if (visible && !v.mode && s?.payment_modes?.length) setV((x) => ({ ...x, mode: s.payment_modes[0] })); }, [visible, s, v.mode]);
   const save = async () => {
     const amount = Number(v.amount);
     if (!v.amount || isNaN(amount) || amount <= 0) return toast("Enter an amount greater than zero", "error");
+    if (!v.mode) return toast("Choose a payment mode", "error");
     setSaving(true);
     try {
       const r = await mutate(path, "POST", { ...v, amount });

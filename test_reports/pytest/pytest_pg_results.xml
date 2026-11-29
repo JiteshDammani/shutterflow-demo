@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="9" skipped="0" tests="27" time="149.385" timestamp="2026-11-29T06:28:43.150666+00:00" hostname="agent-env-89eeb8c3-3ebb-4d8a-b8a6-9bfed079ed72"><testcase classname="tests.test_postgres_regression.TestAuth" name="test_me" time="7.058" /><testcase classname="tests.test_postgres_regression.TestMoney" name="test_client_payments" time="0.000"><failure message="KeyError: 'b1'">tests/test_postgres_regression.py:230: in test_client_payments
+    bid = STATE["b1"]["id"]
+          ^^^^^^^^^^^
+E   KeyError: 'b1'</failure></testcase><testcase classname="tests.test_postgres_regression.TestMoney" name="test_receipt_message" time="0.000"><failure message="KeyError: 'b1'">tests/test_postgres_regression.py:246: in test_receipt_message
+    bid = STATE["b1"]["id"]
+          ^^^^^^^^^^^
+E   KeyError: 'b1'</failure></testcase><testcase classname="tests.test_postgres_regression.TestMoney" name="test_void" time="0.000"><failure message="KeyError: 'b1'">tests/test_postgres_regression.py:256: in test_void
+    bid = STATE["b1"]["id"]
+          ^^^^^^^^^^^
+E   KeyError: 'b1'</failure></testcase><testcase classname="tests.test_postgres_regression.TestMoney" name="test_team_pay_expense_finance" time="0.000"><failure message="KeyError: 'aid'">tests/test_postgres_regression.py:264: in test_team_pay_expense_finance
+    aid = STATE["aid"]
+          ^^^^^^^^^^^^
+E   KeyError: 'aid'</failure></testcase><testcase classname="tests.test_postgres_regression.TestQuotations" name="test_create_with_new_client_totals" time="11.949" /><testcase classname="tests.test_postgres_regression.TestAuth" name="test_no_token_401" time="0.140" /><testcase classname="tests.test_postgres_regression.TestAuth" name="test_staff_forbidden" time="1.136" /><testcase classname="tests.test_postgres_regression.TestAuth" name="test_staff_settings_hides_staff_emails" time="0.123" /><testcase classname="tests.test_postgres_regression.TestCapacity" name="test_capacity_flow" time="55.249" /><testcase classname="tests.test_postgres_regression.TestQuotations" name="test_revision_on_sent_edit" time="8.385" /><testcase classname="tests.test_postgres_regression.TestQuotations" name="test_convert_requires_accept_and_once" time="15.717" /><testcase classname="tests.test_postgres_regression.TestPendingAndStaffEmails" name="test_pending_403" time="1.711" /><testcase classname="tests.test_postgres_regression.TestPendingAndStaffEmails" name="test_staff_email_promotes_immediately" time="4.608"><failure message="AssertionError: {'user_id': 'user_pending_test', 'email': 'pending.test@shutterflow.app', 'name': 'pending.test', 'picture': None, ...}&#10;assert 'pending' == 'staff'&#10;  &#10;  - staff&#10;  + pending">tests/test_postgres_regression.py:338: in test_staff_email_promotes_immediately
+    assert me["role"] == "staff", me
+E   AssertionError: {'user_id': 'user_pending_test', 'email': 'pending.test@shutterflow.app', 'name': 'pending.test', 'picture': None, ...}
+E   assert 'pending' == 'staff'
+E     
+E     - staff
+E     + pending</failure></testcase><testcase classname="tests.test_postgres_regression.TestQuotationsExtra" name="test_numbering_duplicate_delete" time="14.432"><failure message="AssertionError: assert (200 == 200 and 'quo_bf2b912ff37d' != 'quo_6d15cd42316d' and 'SF-Q-2026-0004' == 'quo_6d15cd42316d'&#10; +  where 200 = &lt;Response [200]&gt;.status_code&#10;  &#10;  - quo_6d15cd42316d&#10;  + SF-Q-2026-0004)">tests/test_postgres_regression.py:374: in test_numbering_duplicate_delete
+    assert dup.status_code == 200 and dup.json()["id"] != q1["id"] and dup.json()["duplicated_from"] == q1["id"]
+E   AssertionError: assert (200 == 200 and 'quo_bf2b912ff37d' != 'quo_6d15cd42316d' and 'SF-Q-2026-0004' == 'quo_6d15cd42316d'
+E    +  where 200 = &lt;Response [200]&gt;.status_code
+E     
+E     - quo_6d15cd42316d
+E     + SF-Q-2026-0004)</failure></testcase><testcase classname="tests.test_postgres_regression.TestQuotationsExtra" name="test_concurrent_convert" time="22.074" /><testcase classname="tests.test_postgres_regression.TestCapacity" name="test_bad_capacity_setting" time="2.170" /><testcase classname="tests.test_postgres_regression.TestTeam" name="test_assignment_flow" time="52.603" /><testcase classname="tests.test_postgres_regression.TestClients" name="test_duplicate_and_force" time="9.212" /><testcase classname="tests.test_postgres_regression.TestMessages" name="test_kinds" time="0.000"><failure message="KeyError: 'b1'">tests/test_postgres_regression.py:279: in test_kinds
+    bid = STATE["b1"]["id"]
+          ^^^^^^^^^^^
+E   KeyError: 'b1'</failure></testcase><testcase classname="tests.test_postgres_regression.TestOverview" name="test_endpoints" time="24.561" /><testcase classname="tests.test_postgres_regression.TestClientsExtra" name="test_search_and_archive" time="8.287" /><testcase classname="tests.test_postgres_regression.TestTeam" name="test_staff_bookings_no_finance" time="5.360" /><testcase classname="tests.test_postgres_regression.TestDeliverableFinal" name="test_final_stage_sets_delivered" time="0.000"><failure message="KeyError: 'b1'">tests/test_postgres_regression.py:400: in test_final_stage_sets_delivered
+    bid = STATE["b1"]["id"]
+          ^^^^^^^^^^^
+E   KeyError: 'b1'</failure></testcase><testcase classname="tests.test_postgres_regression.TestReportsBackup" name="test_reports_and_backup_shape" time="20.775" /><testcase classname="tests.test_postgres_regression.TestDeliverables" name="test_links" time="16.473" /><testcase classname="tests.test_postgres_regression.TestPersistence" name="test_rows_in_postgres" time="8.594"><failure message="KeyError: 'srch'">tests/test_postgres_regression.py:439: in test_rows_in_postgres
+    b, p, cl = asyncio.run(go())
+               ^^^^^^^^^^^^^^^^^
+/usr/local/lib/python3.11/asyncio/runners.py:190: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+/usr/local/lib/python3.11/asyncio/runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/local/lib/python3.11/asyncio/base_events.py:654: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+tests/test_postgres_regression.py:435: in go
+    cl = await c.fetchrow("select archived from shutterflow.clients where id=$1", STATE["srch"]["id"])
+                                                                                  ^^^^^^^^^^^^^
+E   KeyError: 'srch'</failure></testcase></testsuite></testsuites>

@@ -12,13 +12,13 @@
       "android": { "buildType": "apk" },
       "env": {
         "EXPO_PUBLIC_SUPABASE_URL": "https://ohmacdrhgzlwizdcvtxi.supabase.co",
-        "EXPO_PUBLIC_BACKEND_URL": "http://10.47.58.175:8001"
+        "EXPO_PUBLIC_BACKEND_URL": "https://shutterflow-backend.onrender.com"
       }
     },
     "production": {
       "env": {
         "EXPO_PUBLIC_SUPABASE_URL": "https://ohmacdrhgzlwizdcvtxi.supabase.co",
-        "EXPO_PUBLIC_BACKEND_URL": "http://10.47.58.175:8001"
+        "EXPO_PUBLIC_BACKEND_URL": "https://shutterflow-backend.onrender.com"
       }
     }
   }

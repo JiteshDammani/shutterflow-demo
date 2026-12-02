@@ -27,6 +27,9 @@ TABLES: Dict[str, Dict[str, Any]] = {
     "clients": {"pk": "id", "cols": {"id": T, "name": T, "phone": T, "alt_phone": T, "email": T, "event_type": T, "event_date": T,
                                      "start_time": T, "end_time": T, "venue": T, "requirements": T, "notes": T, "status": T,
                                      "phone_key": T, "archived": B, "created_at": T, "created_by": T}},
+    "client_events": {"pk": "id", "cols": {"id": T, "client_id": T, "booking_id": T, "event_type": T, "sub_event": T, "event_date": T,
+                                          "start_time": T, "end_time": T, "venue": T, "notes": T, "photographers_needed": I,
+                                          "roles": J, "created_at": T}},
     "team_members": {"pk": "id", "cols": {"id": T, "name": T, "phone": T, "roles": J, "default_rates": J, "notes": T, "active": B, "created_at": T}},
     "quotations": {"pk": "id", "cols": {"id": T, "number": T, "revision": I, "revisions": J, "client_id": T, "client_name": T, "client_phone": T,
                                         "event_type": T, "event_date": T, "start_time": T, "end_time": T, "venue": T, "details": T,
@@ -34,10 +37,10 @@ TABLES: Dict[str, Dict[str, Any]] = {
                                         "tax": N, "total": N, "advance_amount": N, "notes": T, "terms": T, "status": T, "valid_until": T,
                                         "booking_id": T, "duplicated_from": T, "sent_at": T, "created_at": T, "updated_at": T}},
     "bookings": {"pk": "id", "cols": {"id": T, "client_id": T, "client_name": T, "client_phone": T, "quotation_id": T, "quote_number": T,
-                                      "event_type": T, "event_date": T, "start_time": T, "end_time": T, "venue": T, "notes": T, "items": J,
+                                      "event_type": T, "event_date": T, "end_date": T, "start_time": T, "end_time": T, "venue": T, "notes": T, "items": J,
                                       "total_amount": N, "status": T, "checklist": J, "prep_notes": T, "created_at": T, "updated_at": T}},
     "assignments": {"pk": "id", "cols": {"id": T, "booking_id": T, "member_id": T, "member_name": T, "member_phone": T, "role": T, "rate": N,
-                                         "reporting_time": T, "instructions": T, "notes": T, "event_date": T, "created_at": T}},
+                                         "reporting_time": T, "instructions": T, "notes": T, "event_date": T, "event_id": T, "created_at": T}},
     "client_payments": {"pk": "id", "cols": {"id": T, "booking_id": T, "client_id": T, "amount": N, "date": T, "mode": T, "reference": T,
                                              "notes": T, "voided": B, "void_reason": T, "voided_at": T, "created_at": T, "created_by": T}},
     "team_payments": {"pk": "id", "cols": {"id": T, "assignment_id": T, "member_id": T, "member_name": T, "booking_id": T, "amount": N, "date": T,
@@ -52,12 +55,15 @@ FKS = [  # relationships (no cascade: financial history is never silently remove
     ("quotations", "client_id", "clients"), ("bookings", "client_id", "clients"), ("assignments", "booking_id", "bookings"),
     ("assignments", "member_id", "team_members"), ("client_payments", "booking_id", "bookings"), ("team_payments", "assignment_id", "assignments"),
     ("expenses", "booking_id", "bookings"), ("deliverables", "booking_id", "bookings"),
+    ("client_events", "client_id", "clients"), ("client_events", "booking_id", "bookings"), ("assignments", "event_id", "client_events"),
 ]
 INDEXES = [("users", "email", True), ("user_sessions", "user_id", False), ("clients", "phone_key", False), ("quotations", "client_id", False),
            ("bookings", "event_date", False), ("bookings", "client_id", False), ("assignments", "booking_id", False),
            ("assignments", "member_id", False), ("assignments", "event_date", False), ("client_payments", "booking_id", False),
            ("team_payments", "assignment_id", False), ("team_payments", "booking_id", False), ("expenses", "booking_id", False),
-           ("deliverables", "booking_id", False), ("activities", "booking_id", False), ("activities", "client_id", False)]
+           ("deliverables", "booking_id", False), ("activities", "booking_id", False), ("activities", "client_id", False),
+           ("client_events", "client_id", False), ("client_events", "booking_id", False), ("client_events", "event_date", False),
+           ("assignments", "event_id", False)]
 
 
 class ReturnDocument:
@@ -78,8 +84,8 @@ async def _init_conn(conn):
 
 async def connect():
     global _pool
-    _pool = await asyncpg.create_pool(dsn=os.environ["DATABASE_URL"], min_size=6, max_size=10, command_timeout=20,
-                                      statement_cache_size=0, ssl="require", init=_init_conn)
+    _pool = await asyncpg.create_pool(dsn=os.environ["DATABASE_URL"], min_size=6, max_size=10, statement_cache_size=0,
+                                      ssl=os.environ.get("DATABASE_SSL", "require"), init=_init_conn)
     stmts = [f"create schema if not exists {SCHEMA}"]
     for name, t in TABLES.items():
         cols = ", ".join(f"{q(k)} {v}" + (" primary key" if k == t["pk"] else "") for k, v in t["cols"].items())

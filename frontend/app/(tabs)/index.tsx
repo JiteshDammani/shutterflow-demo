@@ -73,17 +73,17 @@ export default function Dashboard() {
               </View>
             )}
             <Section title={`Today · ${fmtDate(d.capacity_today.date)}`}>
-              {d.today.length ? d.today.map((b: any, i: number) => <BookingCard key={b.id} b={b} index={i} showDate={false} />) : <T v="caption">No events today.</T>}
+              {d.today.length ? d.today.map((b: any, i: number) => <BookingCard key={b.id} b={b} index={i} showDate={false} day={b.next_event_date} />) : <T v="caption">No events today.</T>}
             </Section>
             {(d.missing_team.length > 0 || d.incomplete_prep.length > 0 || d.pending_delivery.length > 0) && (
               <Section title="Needs attention" testID="attention-section">
-                {d.missing_team.map((b: any) => <Alert key={`t${b.id}`} icon="people-outline" text={`No team: ${b.client_name} · ${fmtDate(b.event_date)}`} onPress={() => router.push(`/bookings/${b.id}`)} />)}
-                {d.incomplete_prep.slice(0, 5).map((b: any) => <Alert key={`p${b.id}`} icon="checkbox-outline" text={`Prep ${b.prep_done}/${b.prep_total}: ${b.client_name} · ${fmtDate(b.event_date)}`} onPress={() => router.push(`/bookings/${b.id}`)} />)}
+                {d.missing_team.map((b: any) => <Alert key={`t${b.id}`} icon="people-outline" text={`No team: ${b.client_name} · ${fmtDate(b.next_event_date ?? b.event_date)}`} onPress={() => router.push(`/bookings/${b.id}`)} />)}
+                {d.incomplete_prep.slice(0, 5).map((b: any) => <Alert key={`p${b.id}`} icon="checkbox-outline" text={`Prep ${b.prep_done}/${b.prep_total}: ${b.client_name} · ${fmtDate(b.next_event_date ?? b.event_date)}`} onPress={() => router.push(`/bookings/${b.id}`)} />)}
                 {d.pending_delivery.map((b: any) => <Alert key={`d${b.id}`} icon="cloud-upload-outline" text={`Delivery pending: ${b.client_name} · ${fmtDate(b.event_date)}`} onPress={() => router.push(`/bookings/${b.id}`)} />)}
               </Section>
             )}
             <Section title="Upcoming (14 days)" action={<Pressable testID="see-calendar" onPress={() => router.push("/calendar")}><T v="label" color={colors.onAccentSoft}>Calendar</T></Pressable>}>
-              {d.upcoming.length ? d.upcoming.map((b: any, i: number) => <BookingCard key={b.id} b={b} index={i} />) : <Empty title="No upcoming events" subtitle="Accepted quotations become bookings here." />}
+              {d.upcoming.length ? d.upcoming.map((b: any, i: number) => <BookingCard key={b.id} b={b} index={i} day={b.next_event_date} />) : <Empty title="No upcoming events" subtitle="Accepted quotations become bookings here." />}
             </Section>
             {owner && (
               <Section title="Quotations awaiting response">

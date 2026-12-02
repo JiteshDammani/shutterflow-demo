@@ -3,9 +3,10 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 import { useState } from "react";
 import { View } from "react-native";
 
-import { api, mutate } from "@/src/api";
+import { api, ApiError, mutate } from "@/src/api";
+import { EventSummaryCard } from "@/src/components/event-editor";
 import { useFeedback } from "@/src/feedback";
-import { fmtDate, fmtDateTime, fmtTime, useMoney, useSettings, withCapacity } from "@/src/hooks";
+import { fmtDate, fmtDateTime, useMoney, useSettings, withCapacity } from "@/src/hooks";
 import { quoteHtml, sharePdf } from "@/src/share";
 import { spacing, useTheme } from "@/src/theme";
 import { Badge, Button, Card, ErrorView, Loading, Row, Screen, Section, SelectField, T } from "@/src/ui";
@@ -29,8 +30,21 @@ export default function QuoteDetail() {
     setBusy(key);
     try { await fn(); } catch (e: any) { toast(e.message || "Failed. Please retry.", "error"); } finally { setBusy(""); }
   };
+  const events: any[] = d.events ?? [];
+  const simple = d.items.every((i: any) => i.kind === "addon"); // new style: services by name + one final amount
   const convert = () => run("convert", async () => {
-    const b = await withCapacity((ok) => mutate(`/quotations/${id}/convert`, "POST", { confirm_capacity: ok }), confirm);
+    const attempt = async (overlap: boolean): Promise<any> => {
+      try {
+        return await withCapacity((ok) => mutate(`/quotations/${id}/convert`, "POST", { confirm_capacity: ok, confirm_overlap: overlap }), confirm);
+      } catch (e) {
+        if (e instanceof ApiError && e.code === "event_overlap" && !overlap) {
+          const go = await confirm({ title: "Events overlap", message: `${(e.data?.overlaps ?? []).join("\n")}\n\nConvert anyway?`, confirmText: "Convert anyway", cancelText: "Go back" });
+          return go ? attempt(true) : null;
+        }
+        throw e;
+      }
+    };
+    const b = await attempt(false);
     if (b) { toast("Booking created"); router.replace(`/bookings/${b.id}`); }
   });
 
@@ -43,11 +57,17 @@ export default function QuoteDetail() {
       </View>
       <Card>
         <Row label="Client" value={`${d.client_name} · ${d.client_phone}`} />
-        <Row label="Event" value={`${d.event_type} · ${fmtDate(d.event_date, true)}`} />
-        <Row label="Time" value={d.start_time ? `${fmtTime(d.start_time)} – ${fmtTime(d.end_time)}` : "Not set yet"} />
-        <Row label="Venue" value={d.venue || "—"} />
         {d.details ? <T v="caption">{d.details}</T> : null}
       </Card>
+      <Section title={`Events (${events.length})`} testID="quote-events-section">
+        {events.map((e, i) => <EventSummaryCard key={e.id} e={e} index={i} />)}
+      </Section>
+      {simple ? (
+        <Card>
+          {d.items.length > 0 && <><T v="label">Services</T><T testID="quote-services">{d.items.map((i: any) => i.description).join(", ")}</T></>}
+          <Row label="Final amount" value={money(d.total)} strong testID="quote-total" />
+        </Card>
+      ) : (
       <Card>
         {d.items.map((i: any, n: number) => <Row key={n} label={`${i.description} × ${i.quantity} @ ${money(i.rate)}`} value={money(i.amount)} />)}
         <View style={{ height: 1, backgroundColor: colors.divider, marginVertical: spacing.xs }} />
@@ -57,6 +77,7 @@ export default function QuoteDetail() {
         <Row label="Total" value={money(d.total)} strong testID="quote-total" />
         {d.advance_amount ? <Row label="Advance to confirm" value={money(d.advance_amount)} /> : null}
       </Card>
+      )}
       <Section title="Share">
         <View style={{ flexDirection: "row", gap: spacing.sm }}>
           <Button style={{ flex: 1 }} icon="document-outline" title="PDF" variant="secondary" loading={busy === "pdf"} testID="quote-pdf-button"

@@ -6,22 +6,35 @@ import { fmtDate, fmtTime, useMoney } from "@/src/hooks";
 import { spacing, useTheme } from "@/src/theme";
 import { Badge, Card, Icon, Progress, T } from "@/src/ui";
 
-export function BookingCard({ b, index = 0, showDate = true }: { b: any; index?: number; showDate?: boolean }) {
+/** `day`: the date the list is about (calendar day, dashboard "next event"). A multi-event booking then shows that day's events. */
+export function BookingCard({ b, index = 0, showDate = true, day }: { b: any; index?: number; showDate?: boolean; day?: string }) {
   const router = useRouter();
   const money = useMoney();
   const owner = useIsOwner();
   const { colors } = useTheme();
+  const evs: any[] = b.events ?? [];
+  const multi = evs.length > 1;
+  const focus: string = day ?? b.next_event_date ?? b.event_date;
+  const dayEvents = multi ? evs.filter((e) => e.event_date === focus) : [];
+  const dayCount = new Set(evs.map((e) => e.event_date)).size;
   return (
     <Card index={index} testID={`booking-card-${b.id}`} onPress={() => router.push(`/bookings/${b.id}`)}>
       <View style={{ flexDirection: "row", justifyContent: "space-between", gap: spacing.sm }}>
         <View style={{ flex: 1 }}>
           <T v="h3" numberOfLines={1}>{b.client_name}</T>
           <T v="caption">
-            {b.event_type} · {showDate ? `${fmtDate(b.event_date, true)} · ` : ""}{fmtTime(b.start_time)}–{fmtTime(b.end_time)}
+            {multi
+              ? `${b.event_type} · ${showDate ? `${fmtDate(focus, true)} · ` : ""}${evs.length} events${dayCount > 1 ? ` over ${dayCount} days` : ""}`
+              : `${b.event_type} · ${showDate ? `${fmtDate(b.event_date, true)} · ` : ""}${fmtTime(b.start_time)}–${fmtTime(b.end_time)}`}
           </T>
         </View>
         <Badge text={b.status} />
       </View>
+      {dayEvents.map((e) => (
+        <T key={e.id} v="caption" color={e.team?.length ? undefined : colors.error} numberOfLines={1}>
+          {`• ${e.sub_event || e.event_type} ${fmtTime(e.start_time)}–${fmtTime(e.end_time)}${e.photographers_needed ? ` · ${e.team?.length ?? 0}/${e.photographers_needed} team` : ""}`}
+        </T>
+      ))}
       {b.venue ? (
         <View style={{ flexDirection: "row", gap: 4, alignItems: "center" }}>
           <Icon name="location-outline" size={14} color={colors.muted} />
@@ -29,9 +42,9 @@ export function BookingCard({ b, index = 0, showDate = true }: { b: any; index?:
         </View>
       ) : null}
       <View style={{ flexDirection: "row", gap: 4, alignItems: "center" }}>
-        <Icon name="people-outline" size={14} color={b.team?.length ? colors.muted : colors.error} />
-        <T v="caption" color={b.team?.length ? undefined : colors.error} numberOfLines={1}>
-          {b.team?.length ? b.team.map((t: any) => `${t.member_name} (${t.role})`).join(", ") : "No team assigned"}
+        <Icon name="people-outline" size={14} color={b.team?.length && !b.unstaffed_events ? colors.muted : colors.error} />
+        <T v="caption" color={b.team?.length && !b.unstaffed_events ? undefined : colors.error} numberOfLines={1}>
+          {!b.team?.length ? "No team assigned" : b.unstaffed_events ? `${b.unstaffed_events} event${b.unstaffed_events === 1 ? "" : "s"} without team` : [...new Set(b.team.map((t: any) => t.member_name))].join(", ")}
         </T>
       </View>
       {owner && b.finance ? (

@@ -1,0 +1,25 @@
+{
+  "cli": {
+    "version": ">= 16.0.0"
+  },
+  "build": {
+    "development": {
+      "developmentClient": true,
+      "distribution": "internal"
+    },
+    "preview": {
+      "distribution": "internal",
+      "android": { "buildType": "apk" },
+      "env": {
+        "EXPO_PUBLIC_SUPABASE_URL": "https://ohmacdrhgzlwizdcvtxi.supabase.co",
+        "EXPO_PUBLIC_BACKEND_URL": "http://10.47.58.175:8001"
+      }
+    },
+    "production": {
+      "env": {
+        "EXPO_PUBLIC_SUPABASE_URL": "https://ohmacdrhgzlwizdcvtxi.supabase.co",
+        "EXPO_PUBLIC_BACKEND_URL": "http://10.47.58.175:8001"
+      }
+    }
+  }
+}

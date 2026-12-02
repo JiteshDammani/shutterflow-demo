@@ -10,6 +10,7 @@ import time
 import logging
 import os
 import re
+import secrets
 import uuid
 from contextlib import suppress
 from datetime import date, datetime, timedelta, timezone
@@ -30,7 +31,6 @@ ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
 db = pg.db  # Supabase Postgres (schema "shutterflow"), see pg.py
-EMERGENT_SESSION_URL = "https://api.emergent.sh/auth/v1/env/oauth/session-data"
 logger = logging.getLogger("shutterflow")
 
 
@@ -45,6 +45,19 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "inactive_booking_statuses": ["Cancelled"],
     "lead_statuses": ["New Inquiry", "Contacted", "Quoted", "Booked", "Lost"],
     "event_types": ["Wedding", "Pre-Wedding", "Engagement", "Birthday", "Corporate", "Maternity", "Baby Shoot"],
+    "sub_events": {
+        "Wedding": ["Roka", "Engagement / Ring Ceremony", "Haldi", "Mehendi", "Sangeet", "Cocktail Party", "Baraat", "Wedding Ceremony",
+                    "Reception", "Vidaai", "Nikah", "Sakharpuda", "Kelvan"],
+        "Pre-Wedding": ["Outdoor Shoot", "Studio Shoot", "Save the Date Video"],
+        "Engagement": ["Ring Ceremony", "Cocktail Party", "Sangeet"],
+        "Birthday": ["Cake Cutting", "Party / Dinner", "Photoshoot"],
+        "Corporate": ["Conference", "Product Launch", "Award Function", "Team Outing"],
+        "Maternity": ["Indoor Shoot", "Outdoor Shoot", "Godh Bharai"],
+        "Baby Shoot": ["Newborn", "Naamkaran", "Mundan", "Cake Smash"]},
+    "photographer_roles": ["Candid Photographer", "Traditional Photographer"],  # older setting, no longer used (see crew_roles)
+    "crew_roles": ["Candid Photographer", "Traditional Photographer", "Cinematographer", "Traditional Videographer", "Drone Operator"],
+    "crew_rates": {"Candid Photographer": 7500, "Traditional Photographer": 7500, "Cinematographer": 7500, "Traditional Videographer": 7500, "Drone Operator": 7500},
+    "addon_services": ["Photo Editing", "Album", "Live Streaming", "Frame"],
     "services": [
         {"name": "Traditional Photographer", "rate": 15000}, {"name": "Candid Photographer", "rate": 20000},
         {"name": "Cinematographer", "rate": 25000}, {"name": "Traditional Videographer", "rate": 15000},
@@ -80,15 +93,16 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "payment_receipt": "Hello {client_name},\nWe have received {amount} via {mode} on {payment_date} for your {event_type} on {event_date}.\nTotal agreed: {total}\nTotal received: {received}\nBalance: {balance}\nThank you - {studio_name}",
         "payment_reminder": "Hello {client_name},\nA gentle reminder: balance of {balance} is pending for your {event_type} on {event_date} (total {total}, received {received}).\n- {studio_name}",
         "delivery": "Hello {client_name},\nYour {event_type} deliverables are ready!\n{links}\nPlease download and keep a backup. Thank you for choosing {studio_name}.",
-        "team_assignment": "Hi {member_name},\nYou are assigned as {role} for {client_name}'s {event_type}.\nDate: {event_date}\nReporting: {reporting_time}\nEvent: {start_time} - {end_time}\nVenue: {venue}\nInstructions: {instructions}\n- {studio_name}",
+        "team_assignment": "Hi {member_name},\nYou are assigned for {client_name}'s {event_type}:\n{schedule}\nInstructions: {instructions}\n- {studio_name}",
     },
 }
 SETTING_LIST_KEYS = ["capacity_statuses", "booking_statuses", "inactive_booking_statuses", "lead_statuses", "event_types",
                      "team_roles", "payment_modes", "quote_statuses", "deliverable_types", "deliverable_stages",
-                     "expense_categories", "staff_emails"]
+                     "expense_categories", "staff_emails", "photographer_roles", "crew_roles", "addon_services"]
 
 app = FastAPI()
 api = APIRouter(prefix="/api")
+OLD_TEAM_TEMPLATE = "Hi {member_name},\nYou are assigned as {role} for {client_name}'s {event_type}.\nDate: {event_date}\nReporting: {reporting_time}\nEvent: {start_time} - {end_time}\nVenue: {venue}\nInstructions: {instructions}\n- {studio_name}"
 capacity_lock = asyncio.Lock()  # single-process server: serialises capacity & assignment checks with the write
 assign_lock = capacity_lock  # one scheduling lock: reschedules and new assignments can't interleave
 payment_lock = asyncio.Lock()  # balance check + insert of a payment happen atomically
@@ -167,6 +181,10 @@ async def get_settings() -> Dict[str, Any]:
     merged = {**DEFAULT_SETTINGS, **((doc or {}).get("data") or {})}
     merged["templates"] = {**DEFAULT_SETTINGS["templates"], **(merged.get("templates") or {})}
     merged["reminders"] = {**DEFAULT_SETTINGS["reminders"], **(merged.get("reminders") or {})}
+    # the roles used to split an event's photographers (candid, traditional) can always be assigned to team members
+    merged["team_roles"] = list(dict.fromkeys([*merged["team_roles"], *merged["crew_roles"], *merged["photographer_roles"]]))
+    rates = merged.get("crew_rates") or {}  # tentative rate per crew member, per role (a role without a rate gets the usual 7500)
+    merged["crew_rates"] = {r: float(rates.get(r, 7500)) for r in merged["crew_roles"]}
     _SETTINGS_CACHE.update(at=time.monotonic(), v=merged)
     return copy.deepcopy(merged)
 
@@ -264,30 +282,45 @@ async def resolve_role(email: str, existing: Optional[dict]) -> str:
 
 
 class SessionIn(BaseModel):
-    session_id: str
+    access_token: str  # Supabase access token obtained after "Continue with Google"
 
 
 @api.post("/auth/session")
 async def auth_session(body: SessionIn):
+    """Verify the Google sign-in through Supabase Auth, then open an app session.
+
+    The app sends the access token it got from Supabase (Google provider). We ask Supabase who
+    that token belongs to; no JWT secret is needed on our side, only SUPABASE_URL + SUPABASE_ANON_KEY.
+    """
+    supabase_url = os.environ.get("SUPABASE_URL", "").rstrip("/")
+    anon_key = os.environ.get("SUPABASE_ANON_KEY", "")
+    if not supabase_url or not anon_key:
+        err(500, "Sign-in is not configured on the server (SUPABASE_URL / SUPABASE_ANON_KEY missing).", "config")
     try:
         async with httpx.AsyncClient(timeout=15) as hc:
-            r = await hc.get(EMERGENT_SESSION_URL, headers={"X-Session-ID": body.session_id})
+            r = await hc.get(f"{supabase_url}/auth/v1/user",
+                             headers={"Authorization": f"Bearer {body.access_token}", "apikey": anon_key})
     except httpx.HTTPError:
         err(502, "Sign-in service unreachable. Please retry.", "network")
     if r.status_code != 200:
         err(401, "Sign-in failed or expired. Please try again.", "auth")
     data = r.json()
-    email = data["email"].lower()
+    email = (data.get("email") or "").lower()
+    if not email:
+        err(401, "Your Google account did not share an email address.", "auth")
+    meta = data.get("user_metadata") or {}
+    name = meta.get("full_name") or meta.get("name") or email.split("@")[0]
+    picture = meta.get("avatar_url") or meta.get("picture")
     existing = await db.users.find_one({"email": email}, {"_id": 0})
     role = await resolve_role(email, existing)
     if existing:
-        await db.users.update_one({"email": email}, {"$set": {"name": data.get("name"), "picture": data.get("picture"), "role": role}})
+        await db.users.update_one({"email": email}, {"$set": {"name": name, "picture": picture, "role": role}})
         user_id = existing["user_id"]
     else:
         user_id = f"user_{uuid.uuid4().hex[:12]}"
-        await db.users.insert_one({"user_id": user_id, "email": email, "name": data.get("name"), "picture": data.get("picture"),
+        await db.users.insert_one({"user_id": user_id, "email": email, "name": name, "picture": picture,
                                    "role": role, "created_at": now_iso()})
-    token = data["session_token"]
+    token = secrets.token_urlsafe(32)  # our own app session token (stored in user_sessions)
     await db.user_sessions.delete_many({"expires_at": {"$lt": datetime.now(timezone.utc)}})
     await db.user_sessions.insert_one({"session_token": token, "user_id": user_id, "created_at": datetime.now(timezone.utc),
                                        "expires_at": datetime.now(timezone.utc) + timedelta(days=7)})
@@ -346,6 +379,18 @@ async def write_settings(body: Dict[str, Any], user: dict = Depends(owner_user))
         if not isinstance(s[k], list) or not all(isinstance(x, str) for x in s[k]):
             err(422, f"{k} must be a list of text values", "validation")
         s[k] = [x.strip() for x in s[k] if x.strip()]
+    se = s.get("sub_events")
+    if not isinstance(se, dict) or not all(isinstance(k, str) and isinstance(v, list) and all(isinstance(x, str) for x in v) for k, v in se.items()):
+        err(422, "sub_events must list the sub-event names for each event type", "validation")
+    s["sub_events"] = {k.strip(): [x.strip() for x in v if x.strip()] for k, v in se.items() if k.strip()}
+    if not s["crew_roles"]:
+        err(422, "crew_roles cannot be empty", "validation")
+    try:
+        s["crew_rates"] = {str(k): money(float(v)) for k, v in (s.get("crew_rates") or {}).items()}
+    except (TypeError, ValueError):
+        err(422, "Crew rates must be numbers", "validation")
+    if any(v < 0 for v in s["crew_rates"].values()):
+        err(422, "Crew rates cannot be negative", "validation")
     for k in ("booking_statuses", "event_types", "payment_modes", "quote_statuses", "deliverable_stages"):
         if not s[k]:
             err(422, f"{k} cannot be empty", "validation")
@@ -366,6 +411,174 @@ async def write_settings(body: Dict[str, Any], user: dict = Depends(owner_user))
     return s
 
 
+# ------------------------------------------------------------------ events (sub-events of a client)
+class RoleCount(BaseModel):
+    role: str
+    count: int
+
+
+class EventIn(BaseModel):
+    id: Optional[str] = None
+    event_type: str
+    sub_event: str  # picked from Settings > sub_events, or typed by hand ("Other")
+    event_date: str
+    start_time: str
+    end_time: str
+    venue: Optional[str] = ""
+    notes: Optional[str] = ""
+    photographers_needed: int = 0  # per event: Haldi may need 2, Sangeet 5
+    roles: Optional[List[RoleCount]] = None  # None = keep what is stored (the split is normally made in the quotation)
+
+
+EVENT_FIELDS = ("event_type", "sub_event", "event_date", "start_time", "end_time", "venue", "notes", "photographers_needed", "roles")
+
+
+def ev_label(e: dict) -> str:
+    return e.get("sub_event") or e.get("event_type") or "Event"
+
+
+def check_crew(roles: List[Any], s: dict, label: str) -> tuple:
+    """Crew of one event: how many of each role (candid, traditional, cinematographer, videographer, drone ...). Returns (list, total)."""
+    out: Dict[str, int] = {}
+    for r in roles:
+        r = r if isinstance(r, dict) else r.model_dump()
+        name, cnt = (r.get("role") or "").strip(), int(r.get("count") or 0)
+        if name not in s["crew_roles"] and name not in s["photographer_roles"]:
+            err(422, f"{label}: '{name}' is not a crew role (see Settings)", "validation")
+        if cnt < 0 or cnt > 50:
+            err(422, f"{label}: {name} count must be between 0 and 50", "validation")
+        if cnt:
+            out[name] = out.get(name, 0) + cnt
+    return [{"role": k, "count": v} for k, v in out.items()], sum(out.values())
+
+
+def clean_event(e: EventIn, s: dict, old: Optional[dict] = None) -> dict:
+    """Validate one event and return the fields that are stored."""
+    et, sub = (e.event_type or "").strip(), (e.sub_event or "").strip()
+    if not et:
+        err(422, "Choose the event type", "validation")
+    if not sub and not (old is not None and not (old.get("sub_event") or "").strip()):  # events from before sub-events may stay unnamed
+        err(422, "Choose the event, or type its name under Other", "validation")
+    if len(sub) > 80:
+        err(422, "Event name is too long (max 80 characters)", "validation")
+    check_date(e.event_date, f"{sub}: date", required=True)
+    check_time(e.start_time, f"{sub}: start time", True)
+    check_time(e.end_time, f"{sub}: end time", True)
+    if mins(e.end_time) <= mins(e.start_time):
+        err(422, f"{sub}: end time must be after start time", "validation")
+    if e.roles is not None:
+        roles, needed = check_crew(e.roles, s, sub)
+    elif old is not None and old.get("roles"):
+        roles, needed = old["roles"], sum(r["count"] for r in old["roles"])  # no crew sent: keep what is stored
+    else:
+        roles, needed = [], e.photographers_needed  # older apps send only a total
+    if not 0 <= needed <= 200:
+        err(422, f"{sub}: crew count must be between 0 and 200", "validation")
+    return {"event_type": et, "sub_event": sub, "event_date": e.event_date, "start_time": e.start_time, "end_time": e.end_time,
+            "venue": (e.venue or "").strip(), "notes": (e.notes or "").strip(), "photographers_needed": needed, "roles": roles}
+
+
+def find_overlaps(events: List[dict]) -> List[str]:
+    out = []
+    timed = [e for e in events if e.get("start_time") and e.get("end_time")]
+    for i, a in enumerate(timed):
+        for b in timed[i + 1:]:
+            if a["event_date"] == b["event_date"] and mins(a["start_time"]) < mins(b["end_time"]) and mins(b["start_time"]) < mins(a["end_time"]):
+                out.append(f"{ev_label(a)} ({a['start_time']}-{a['end_time']}) overlaps {ev_label(b)} "
+                           f"({b['start_time']}-{b['end_time']}) on {fdate(a['event_date'])}")
+    return out
+
+
+def overlap_guard(events: List[dict], confirmed: bool):
+    overlaps = find_overlaps(events)
+    if overlaps and not confirmed:
+        err(409, "Some events overlap in time: " + "; ".join(overlaps) + ". Continue anyway?", "event_overlap", overlaps=overlaps)
+
+
+def summarize_events(events: List[dict]) -> dict:
+    """Booking / client summary fields (kept so lists, search and the calendar keep working): first day + all types and venues."""
+    evs = sorted(events, key=lambda e: (e["event_date"], e.get("start_time") or "99:99"))
+    first = evs[0]
+    day = [e for e in evs if e["event_date"] == first["event_date"]]
+    starts = [e["start_time"] for e in day if e.get("start_time")]
+    ends = [e["end_time"] for e in day if e.get("end_time")]
+    types: List[str] = []
+    venues: List[str] = []
+    for e in evs:
+        if e.get("event_type") and e["event_type"] not in types:
+            types.append(e["event_type"])
+        if e.get("venue") and e["venue"] not in venues:
+            venues.append(e["venue"])
+    return {"event_type": " + ".join(types), "event_date": first["event_date"],
+            "start_time": min(starts, key=mins) if starts else "", "end_time": max(ends, key=mins) if ends else "",
+            "venue": " / ".join(venues)}
+
+
+async def client_events(client_id: str, unbooked: bool = False) -> List[dict]:
+    f: Dict[str, Any] = {"client_id": client_id}
+    if unbooked:
+        f["booking_id"] = None
+    return await db.client_events.find(f, {"_id": 0}).sort([("event_date", 1), ("start_time", 1)]).to_list(500)
+
+
+async def booking_events_of(bid: str) -> List[dict]:
+    return await db.client_events.find({"booking_id": bid}, {"_id": 0}).sort([("event_date", 1), ("start_time", 1)]).to_list(500)
+
+
+def new_event_doc(client_id: str, booking_id: Optional[str], fields: dict) -> dict:
+    return {"id": new_id("evt"), "client_id": client_id, "booking_id": booking_id,
+            **{k: fields.get(k) for k in EVENT_FIELDS}, "created_at": now_iso()}
+
+
+def legacy_event_fields(src: dict) -> dict:
+    """One event built from the old single-event fields of a client / booking / quotation."""
+    return {"event_type": (src.get("event_type") or "").strip(), "sub_event": "", "event_date": src.get("event_date") or "",
+            "start_time": src.get("start_time") or "", "end_time": src.get("end_time") or "", "venue": src.get("venue") or "",
+            "notes": "", "photographers_needed": 0, "roles": []}
+
+
+async def write_events(client_id: str, booking_id: Optional[str], old: List[dict], final: List[dict]):
+    """Persist `final` (dicts that carry an id already exist) and delete events of `old` that are missing from it."""
+    keep = {e["id"] for e in final if e.get("id")}
+    for e in old:
+        if e["id"] not in keep:
+            if await db.assignments.find_one({"event_id": e["id"]}, {"_id": 0, "id": 1}):
+                err(409, f"{ev_label(e)} has team assigned. Remove those assignments first.", "has_assignments")
+            await db.client_events.delete_one({"id": e["id"]})
+    for e in final:
+        fields = {k: e.get(k) for k in EVENT_FIELDS}
+        if e.get("id"):
+            await db.client_events.update_one({"id": e["id"]}, {"$set": {**fields, "client_id": client_id, "booking_id": booking_id}})
+            await db.assignments.update_many({"event_id": e["id"]}, {"$set": {"event_date": fields["event_date"]}})
+        else:
+            await db.client_events.insert_one(new_event_doc(client_id, booking_id, fields))
+
+
+async def backfill_events():
+    """Idempotent upgrade for data created before multi-event support: every booking / client gets one event row."""
+    evs = await db.client_events.find({}, {"_id": 0, "client_id": 1, "booking_id": 1}).to_list(100000)
+    booked = {e["booking_id"] for e in evs if e.get("booking_id")}
+    have = {e["client_id"] for e in evs}
+    for b in await db.bookings.find({}, {"_id": 0}).to_list(100000):
+        if b["id"] not in booked:
+            await db.client_events.insert_one(new_event_doc(b["client_id"], b["id"], legacy_event_fields(b)))
+            have.add(b["client_id"])
+    for c in await db.clients.find({}, {"_id": 0}).to_list(100000):
+        if c["id"] not in have and c.get("event_date"):
+            await db.client_events.insert_one(new_event_doc(c["id"], None, legacy_event_fields(c)))
+    by_booking: Dict[str, List[dict]] = {}
+    for e in await db.client_events.find({"booking_id": {"$ne": None}}, {"_id": 0, "id": 1, "booking_id": 1, "event_date": 1}).to_list(100000):
+        by_booking.setdefault(e["booking_id"], []).append(e)
+    for b in await db.bookings.find({}, {"_id": 0, "id": 1, "end_date": 1, "event_date": 1}).to_list(100000):
+        if not b.get("end_date"):  # last day of the booking: it is "past" only after its last event
+            last = max([e["event_date"] for e in by_booking.get(b["id"], [])] or [b["event_date"]])
+            await db.bookings.update_one({"id": b["id"]}, {"$set": {"end_date": last}})
+    for a in await db.assignments.find({"event_id": None}, {"_id": 0}).to_list(100000):
+        mine = by_booking.get(a["booking_id"], [])
+        if len(mine) == 1:  # assignments made before events existed belong to the booking's only event
+            await db.assignments.update_one({"id": a["id"]}, {"$set": {"event_id": mine[0]["id"]}})
+
+
 # ------------------------------------------------------------------ clients
 class ClientIn(BaseModel):
     name: str
@@ -381,6 +594,8 @@ class ClientIn(BaseModel):
     notes: Optional[str] = ""
     status: Optional[str] = ""
     force_new: bool = False
+    events: Optional[List[EventIn]] = None  # the client's events (sub-events), each with its own date, time and photographer count
+    confirm_overlap: bool = False
 
     @field_validator("name")
     @classmethod
@@ -388,6 +603,9 @@ class ClientIn(BaseModel):
         if not v.strip():
             raise ValueError("Name is required")
         return v.strip()
+
+
+CLIENT_EXCLUDE = {"force_new", "events", "confirm_overlap"}
 
 
 def validate_client(c: ClientIn):
@@ -408,11 +626,21 @@ async def create_client_doc(c: ClientIn, user: dict) -> dict:
         if dups:
             err(409, "A client with this number already exists. Use the existing record or confirm a new one.",
                 "duplicate_client", matches=dups)
-    doc = c.model_dump(exclude={"force_new"})
+    events = [clean_event(e, s) for e in (c.events or [])]
+    overlap_guard(events, c.confirm_overlap)
+    doc = c.model_dump(exclude=CLIENT_EXCLUDE)
+    if events:
+        doc.update(summarize_events(events))
     doc.update({"id": new_id("cli"), "phone_key": phone_key(c.phone), "status": c.status or (s["lead_statuses"] or [""])[0],
                 "archived": False, "created_at": now_iso(), "created_by": user["email"]})
     await db.clients.insert_one(doc)
+    if events:
+        for f in events:
+            await db.client_events.insert_one(new_event_doc(doc["id"], None, f))
+    elif doc.get("event_date"):  # old-style single event
+        await db.client_events.insert_one(new_event_doc(doc["id"], None, legacy_event_fields(doc)))
     doc.pop("_id", None)
+    doc["events"] = await client_events(doc["id"])
     await log_activity(user, "Client created", doc["name"], client_id=doc["id"], entity_type="client")
     return doc
 
@@ -440,7 +668,7 @@ async def get_client(cid: str, user: dict = Depends(active_user)):
         err(404, "Client not found", "not_found")
     owner = user["role"] == "owner"
     bookings = await enrich_bookings(await db.bookings.find({"client_id": cid}, {"_id": 0}).sort("event_date", -1).to_list(500), owner)
-    out = {"client": c, "bookings": bookings,
+    out = {"client": c, "events": await client_events(cid), "bookings": bookings,
            "activities": visible_activities(await db.activities.find({"client_id": cid}, {"_id": 0}).sort("at", -1).to_list(200), owner)}
     bids = [b["id"] for b in bookings]
     out["deliverables"] = await db.deliverables.find({"booking_id": {"$in": bids}}, {"_id": 0}).to_list(500)
@@ -456,6 +684,7 @@ async def get_client(cid: str, user: dict = Depends(active_user)):
 @api.put("/clients/{cid}")
 async def update_client(cid: str, c: ClientIn, user: dict = Depends(active_user)):
     validate_client(c)
+    s = await get_settings()
     old = await db.clients.find_one({"id": cid}, {"_id": 0})
     if not old:
         err(404, "Client not found", "not_found")
@@ -463,12 +692,40 @@ async def update_client(cid: str, c: ClientIn, user: dict = Depends(active_user)
         dups = await db.clients.find({"phone_key": phone_key(c.phone), "id": {"$ne": cid}, "archived": {"$ne": True}}, {"_id": 0}).to_list(5)
         if dups:
             err(409, "Another client already uses this number.", "duplicate_client", matches=dups)
-    upd = c.model_dump(exclude={"force_new"})
+    old_events = await client_events(cid)
+    booked = [e for e in old_events if e.get("booking_id")]
+    unbooked_old = [e for e in old_events if not e.get("booking_id")]
+    final_unbooked = unbooked_old
+    if c.events is not None:
+        by_id = {e["id"]: e for e in old_events}
+        final_unbooked = []
+        for ei in c.events:
+            cur = by_id.get(ei.id) if ei.id else None
+            if ei.id and not cur:
+                err(404, "Event not found for this client", "not_found")
+            new = clean_event(ei, s, cur)
+            if cur and cur.get("booking_id"):  # events inside a booking are changed from the booking, not from here
+                if any(new[k] != cur.get(k) for k in EVENT_FIELDS[:-1]):
+                    err(409, f"{ev_label(cur)} is part of a booking. Change it from the booking.", "event_booked")
+                continue
+            if not cur and booked:
+                err(409, "This client already has a booking. Add new events from the booking.", "client_booked")
+            final_unbooked.append({**cur, **new} if cur else new)
+        overlap_guard(booked + final_unbooked, c.confirm_overlap)
+    upd = c.model_dump(exclude=CLIENT_EXCLUDE)
+    if booked or final_unbooked:
+        upd.update(summarize_events(booked + final_unbooked))
     upd["phone_key"] = phone_key(c.phone)
     upd["status"] = c.status or old.get("status", "")
     await db.clients.update_one({"id": cid}, {"$set": upd})
+    if c.events is not None:
+        await write_events(cid, None, unbooked_old, final_unbooked)
+    elif not old_events and upd.get("event_date"):
+        await db.client_events.insert_one(new_event_doc(cid, None, legacy_event_fields(upd)))
     await log_activity(user, "Client updated", c.name, client_id=cid, entity_type="client")
-    return await db.clients.find_one({"id": cid}, {"_id": 0})
+    out = await db.clients.find_one({"id": cid}, {"_id": 0})
+    out["events"] = await client_events(cid)
+    return out
 
 
 @api.post("/clients/{cid}/archive")
@@ -490,11 +747,16 @@ class LineItem(BaseModel):
     rate: float = 0
 
 
+class QuoteEventIn(BaseModel):
+    event_id: str
+    roles: List[RoleCount] = []  # the crew of the event: how many of each role
+
+
 class QuoteIn(BaseModel):
     client_id: Optional[str] = None
     new_client: Optional[ClientIn] = None
-    event_type: str
-    event_date: str
+    event_type: Optional[str] = ""  # only used for old-style clients that have no events yet
+    event_date: Optional[str] = ""
     start_time: Optional[str] = ""
     end_time: Optional[str] = ""
     venue: Optional[str] = ""
@@ -505,9 +767,21 @@ class QuoteIn(BaseModel):
     notes: Optional[str] = ""
     terms: Optional[str] = None
     advance_amount: float = 0
+    events: Optional[List[QuoteEventIn]] = None  # crew per event; None = leave as is
+    services: Optional[List[str]] = None  # add-on services by name (Photo Editing, Album ...), no prices
+    final_amount: Optional[float] = None  # the one amount typed by the operator; when sent, `items` / discount are not used
 
 
 def calc_quote(q: QuoteIn, s: dict) -> dict:
+    if q.final_amount is not None:  # the operator types one final amount; services are listed by name only
+        if q.final_amount <= 0:
+            err(422, "Enter the final amount", "validation")
+        names = list(dict.fromkeys(n.strip() for n in (q.services or []) if n and n.strip()))
+        if any(len(n) > 80 for n in names):
+            err(422, "Service name is too long", "validation")
+        total = money(q.final_amount)
+        return {"items": [{"description": n, "service": n, "kind": "addon", "quantity": 1, "rate": 0, "amount": 0} for n in names],
+                "subtotal": total, "discount_value": 0, "tax_percent": 0, "tax": 0, "total": total}
     if not q.items:
         err(422, "Add at least one service or item", "validation")
     items = []
@@ -531,6 +805,36 @@ def calc_quote(q: QuoteIn, s: dict) -> dict:
     if q.advance_amount < 0 or q.advance_amount > total:
         err(422, "Advance must be between 0 and the total", "validation")
     return {"items": items, "subtotal": subtotal, "discount_value": disc, "tax_percent": s["tax_percent"], "tax": tax, "total": total}
+
+
+async def quote_events_for(cl: dict, q: QuoteIn, s: dict) -> List[dict]:
+    """Events a quotation covers: the client's events that are not in a booking yet (old-style clients get one from the quote's fields)."""
+    evs = await client_events(cl["id"], unbooked=True)
+    if not evs:
+        validate_event(q.event_date, q.start_time, q.end_time)
+        if not (q.event_type or "").strip():
+            err(422, "Event type is required", "validation")
+        doc = new_event_doc(cl["id"], None, legacy_event_fields(q.model_dump()))
+        await db.client_events.insert_one(doc)
+        evs = [doc]
+    if q.events:
+        by_id = {e["id"]: e for e in evs}
+        for qe in q.events:
+            ev = by_id.get(qe.event_id)
+            if not ev:
+                err(422, "A listed event does not belong to this client or is already booked", "validation")
+            roles, total = check_crew(qe.roles, s, ev_label(ev))
+            if roles != (ev.get("roles") or []):
+                ev["roles"], ev["photographers_needed"] = roles, total
+                await db.client_events.update_one({"id": ev["id"]}, {"$set": {"roles": roles, "photographers_needed": total}})
+    return evs
+
+
+async def events_of_quote(q: dict) -> List[dict]:
+    bid = q.get("booking_id")
+    if bid and bid != "__converting__":
+        return await booking_events_of(bid)
+    return await client_events(q["client_id"], unbooked=True)
 
 
 def validate_event(event_date, start_time, end_time):
@@ -570,7 +874,6 @@ async def list_quotes(status: str = "", q: str = "", user: dict = Depends(owner_
 @api.post("/quotations")
 async def create_quote(q: QuoteIn, user: dict = Depends(owner_user)):
     s = await get_settings()
-    validate_event(q.event_date, q.start_time, q.end_time)
     calc = calc_quote(q, s)
     if q.client_id:
         cl = await db.clients.find_one({"id": q.client_id}, {"_id": 0})
@@ -578,20 +881,26 @@ async def create_quote(q: QuoteIn, user: dict = Depends(owner_user)):
             err(404, "Selected client not found", "not_found")
     elif q.new_client:
         nc = q.new_client
+        if not nc.events:
+            validate_event(q.event_date, q.start_time, q.end_time)
+            if not (q.event_type or "").strip():
+                err(422, "Event type is required", "validation")
         for k in ("event_type", "event_date", "start_time", "end_time", "venue"):
             if not getattr(nc, k):
                 setattr(nc, k, getattr(q, k))
         cl = await create_client_doc(nc, user)
     else:
         err(422, "Select an existing client or enter new client details", "validation")
+    evs = await quote_events_for(cl, q, s)
     doc = {"id": new_id("quo"), "number": await next_quote_number(s), "revision": 1, "revisions": [],
            "client_id": cl["id"], "client_name": cl["name"], "client_phone": cl["phone"],
-           **q.model_dump(exclude={"client_id", "new_client", "items"}), **calc,
+           **q.model_dump(exclude={"client_id", "new_client", "items", "events", "services", "final_amount"}), **calc, **summarize_events(evs),
            "terms": q.terms if q.terms is not None else s["quote_terms"],
            "status": s["quote_draft_status"], "valid_until": (date.today() + timedelta(days=s["quote_validity_days"])).isoformat(),
            "booking_id": None, "created_at": now_iso(), "updated_at": now_iso()}
     await db.quotations.insert_one(doc)
     doc.pop("_id", None)
+    doc["events"] = evs
     await log_activity(user, "Quotation created", f"{doc['number']} total {fmt_money(doc['total'], s)}",
                        client_id=cl["id"], quotation_id=doc["id"], entity_type="quotation")
     return doc
@@ -602,7 +911,9 @@ async def get_quote(qid: str, user: dict = Depends(owner_user)):
     q = await db.quotations.find_one({"id": qid}, {"_id": 0})
     if not q:
         err(404, "Quotation not found", "not_found")
-    return await quote_with_flags(q, await get_settings())
+    q = await quote_with_flags(q, await get_settings())
+    q["events"] = await events_of_quote(q)
+    return q
 
 
 @api.put("/quotations/{qid}")
@@ -613,9 +924,10 @@ async def update_quote(qid: str, q: QuoteIn, user: dict = Depends(owner_user)):
         err(404, "Quotation not found", "not_found")
     if old.get("booking_id") or old["status"] == s["quote_accepted_status"]:
         err(409, "Accepted/converted quotations are locked. Duplicate it to make changes.", "locked")
-    validate_event(q.event_date, q.start_time, q.end_time)
     calc = calc_quote(q, s)
-    upd = {**q.model_dump(exclude={"client_id", "new_client", "items"}), **calc, "updated_at": now_iso()}
+    cl = await db.clients.find_one({"id": old["client_id"]}, {"_id": 0})
+    evs = await quote_events_for(cl, q, s)
+    upd = {**q.model_dump(exclude={"client_id", "new_client", "items", "events", "services", "final_amount"}), **calc, **summarize_events(evs), "updated_at": now_iso()}
     if upd["terms"] is None:
         upd["terms"] = old.get("terms", "")
     ops: Dict[str, Any] = {"$set": upd}
@@ -681,10 +993,11 @@ async def delete_quote(qid: str, user: dict = Depends(owner_user)):
 
 # ------------------------------------------------------------------ bookings & capacity
 async def capacity_state(event_date: str, s: dict, exclude_id: Optional[str] = None) -> dict:
-    f: Dict[str, Any] = {"event_date": event_date, "status": {"$in": s["capacity_statuses"]}}
-    if exclude_id:
-        f["id"] = {"$ne": exclude_id}
-    others = await db.bookings.find(f, {"_id": 0, "id": 1, "client_name": 1, "event_type": 1}).to_list(100)
+    """A booking uses ONE slot on every day it has events, however many events it has that day."""
+    evs = await db.client_events.find({"event_date": event_date, "booking_id": {"$ne": None}}, {"_id": 0, "booking_id": 1}).to_list(1000)
+    ids = list({e["booking_id"] for e in evs} - {exclude_id})
+    others = await db.bookings.find({"id": {"$in": ids}, "status": {"$in": s["capacity_statuses"]}},
+                                    {"_id": 0, "id": 1, "client_name": 1, "event_type": 1}).to_list(100) if ids else []
     limit = int(s["daily_capacity"])
     return {"date": event_date, "count": len(others), "limit": limit, "remaining": max(limit - len(others), 0),
             "full": len(others) >= limit, "bookings": others, "counted_statuses": s["capacity_statuses"]}
@@ -698,7 +1011,7 @@ def capacity_guard(cap: dict, status: str, s: dict, confirmed: bool):
                  f"Change the date or raise the limit in Settings.", "capacity_full", capacity=cap)
     if cap["count"] > 0 and not confirmed:
         left = cap["limit"] - cap["count"] - 1
-        err(409, f"{cap['count']} event{'s' if cap['count'] > 1 else ''} already booked on {fdate(cap['date'])}. "
+        err(409, f"{cap['count']} booking{'s' if cap['count'] > 1 else ''} already on {fdate(cap['date'])}. "
                  f"After this booking {left} slot{'s' if left != 1 else ''} will remain.", "capacity_warning", capacity=cap)
 
 
@@ -738,9 +1051,15 @@ async def enrich_bookings(bookings: List[dict], owner: bool) -> List[dict]:
 
     async def nothing():
         return {}
-    asg, fin = await asyncio.gather(db.assignments.find({"booking_id": {"$in": ids}}, {"_id": 0}).to_list(10000),
-                                    finance_for(bookings) if owner else nothing())
+    asg, fin, evs = await asyncio.gather(db.assignments.find({"booking_id": {"$in": ids}}, {"_id": 0}).to_list(10000),
+                                         finance_for(bookings) if owner else nothing(),
+                                         db.client_events.find({"booking_id": {"$in": ids}}, {"_id": 0}).sort([("event_date", 1), ("start_time", 1)]).to_list(10000))
     for b in bookings:
+        b["events"] = [e for e in evs if e["booking_id"] == b["id"]]
+        for e in b["events"]:
+            e["team"] = [{"id": a["id"], "member_id": a["member_id"], "member_name": a["member_name"], "role": a["role"]}
+                         for a in asg if a["booking_id"] == b["id"] and a.get("event_id") == e["id"]]
+        b["unstaffed_events"] = sum(1 for e in b["events"] if not e["team"])
         b["is_inactive"] = b["status"] in s["inactive_booking_statuses"]
         b["team"] = [{"member_name": a["member_name"], "role": a["role"], "member_id": a["member_id"]} for a in asg if a["booking_id"] == b["id"]]
         cl = b.get("checklist") or []
@@ -755,30 +1074,91 @@ async def enrich_bookings(bookings: List[dict], owner: bool) -> List[dict]:
 
 class BookingIn(BaseModel):
     client_id: str
-    event_type: str
-    event_date: str
-    start_time: str
-    end_time: str
+    event_type: Optional[str] = ""  # old-style single event; ignored when `events` is sent
+    event_date: Optional[str] = ""
+    start_time: Optional[str] = ""
+    end_time: Optional[str] = ""
     venue: Optional[str] = ""
     notes: Optional[str] = ""
     items: List[LineItem] = []
     total_amount: float = 0
     status: Optional[str] = None
     confirm_capacity: bool = False
+    events: Optional[List[EventIn]] = None  # all events of the booking (id = existing event); None = leave events as they are
+    confirm_overlap: bool = False
 
 
-async def booking_conflicts_on_reschedule(bid: str, event_date: str, start: str, end: str, s: dict) -> List[str]:
-    out = []
-    for a in await db.assignments.find({"booking_id": bid}, {"_id": 0}).to_list(100):
-        c = await member_conflicts(a["member_id"], event_date, a.get("reporting_time") or start, end, s, exclude_booking=bid)
-        out += [f"{a['member_name']} is busy with {x['client_name']} ({x['start_time']}-{x['end_time']})" for x in c]
-    return out
+async def reschedule_conflicts(bid: str, old_events: List[dict], final: List[dict], s: dict) -> List[str]:
+    """Team conflicts created by moving events of a booking: against other bookings, and between its own events."""
+    old_by = {e["id"]: e for e in old_events}
+    fin_by = {e["id"]: e for e in final if e.get("id")}
+    changed = {i for i, e in fin_by.items() if i in old_by and (e["event_date"], e["start_time"], e["end_time"]) != (
+        old_by[i]["event_date"], old_by[i]["start_time"], old_by[i]["end_time"])}
+    if not changed:
+        return []
+    asg = await db.assignments.find({"booking_id": bid}, {"_id": 0}).to_list(500)
+    out: List[str] = []
+    for a in asg:
+        if a.get("event_id") not in changed:
+            continue
+        e = fin_by[a["event_id"]]
+        start = a.get("reporting_time") or e["start_time"]
+        for x in await member_conflicts(a["member_id"], e["event_date"], start, e["end_time"], s, exclude_booking=bid):
+            out.append(f"{a['member_name']} is busy with {x['client_name']} ({x['start_time']}-{x['end_time']})")
+        for o in asg:  # the member's other events in this same booking, at their new times
+            oe = fin_by.get(o.get("event_id")) if o["id"] != a["id"] and o["member_id"] == a["member_id"] else None
+            if oe and oe["event_date"] == e["event_date"] and mins(start) < mins(oe["end_time"]) and mins(o.get("reporting_time") or oe["start_time"]) < mins(e["end_time"]):
+                out.append(f"{a['member_name']} would be double-booked for {ev_label(e)} and {ev_label(oe)}")
+    return list(dict.fromkeys(out))
 
 
-async def save_booking(body: BookingIn, user: dict, s: dict, bid: Optional[str] = None, quotation: Optional[dict] = None) -> dict:
+def _legacy_checked(body: BookingIn) -> dict:
     validate_event(body.event_date, body.start_time, body.end_time)
     check_time(body.start_time, "Start time", True)
     check_time(body.end_time, "End time", True)
+    if not (body.event_type or "").strip():
+        err(422, "Event type is required", "validation")
+    return legacy_event_fields(body.model_dump())
+
+
+async def plan_booking_events(body: BookingIn, cl: dict, s: dict, bid: Optional[str], old_events: List[dict],
+                              link_event_ids: Optional[List[str]]) -> List[dict]:
+    """The events the booking will have after this save (dicts carrying an id already exist in the database)."""
+    if bid is None:
+        unbooked = {e["id"]: e for e in await client_events(cl["id"], unbooked=True)}
+        if link_event_ids is not None:  # quotation conversion: the client's current events
+            rows = [unbooked[i] for i in link_event_ids if i in unbooked]
+            if not rows:
+                err(422, "There are no events to book", "validation")
+            return rows
+        if body.events:
+            out = []
+            for ei in body.events:
+                cur = unbooked.get(ei.id) if ei.id else None
+                if ei.id and not cur:
+                    err(404, "Event not found for this client", "not_found")
+                out.append({**cur, **clean_event(ei, s, cur)} if cur else clean_event(ei, s))
+            return out
+        return [_legacy_checked(body)]  # old-style single-event booking
+    if body.events is not None:
+        if not body.events:
+            err(422, "A booking needs at least one event", "validation")
+        by_id = {e["id"]: e for e in old_events}
+        out = []
+        for ei in body.events:
+            cur = by_id.get(ei.id) if ei.id else None
+            if ei.id and not cur:
+                err(404, "Event not found in this booking", "not_found")
+            out.append({**cur, **clean_event(ei, s, cur)} if cur else clean_event(ei, s))
+        return out
+    if len(old_events) == 1 and body.event_date:  # older screens edit the single event through the booking fields
+        return [{**old_events[0], **_legacy_checked(body), "sub_event": old_events[0].get("sub_event", ""),
+                 "photographers_needed": old_events[0].get("photographers_needed", 0), "roles": old_events[0].get("roles") or []}]
+    return old_events
+
+
+async def save_booking(body: BookingIn, user: dict, s: dict, bid: Optional[str] = None, quotation: Optional[dict] = None,
+                       link_event_ids: Optional[List[str]] = None) -> dict:
     status = body.status or s["default_booking_status"]
     if status not in s["booking_statuses"]:
         err(422, "Unknown booking status", "validation")
@@ -788,28 +1168,37 @@ async def save_booking(body: BookingIn, user: dict, s: dict, bid: Optional[str] 
     if not cl:
         err(404, "Client not found", "not_found")
     async with capacity_lock:
-        cap = await capacity_state(body.event_date, s, exclude_id=bid)
         old = await db.bookings.find_one({"id": bid}, {"_id": 0}) if bid else None
         if bid and not old:
             err(404, "Booking not found", "not_found")
-        unchanged = old and old["event_date"] == body.event_date and old["status"] in s["capacity_statuses"]
-        if not unchanged:
-            capacity_guard(cap, status, s, body.confirm_capacity)
-        if old and status not in s["inactive_booking_statuses"] and (
-                old["event_date"], old["start_time"], old["end_time"]) != (body.event_date, body.start_time, body.end_time):
-            conf = await booking_conflicts_on_reschedule(bid, body.event_date, body.start_time, body.end_time, s)
+        old_events = await booking_events_of(bid) if bid else []
+        final = await plan_booking_events(body, cl, s, bid, old_events, link_event_ids)
+        summ = summarize_events(final)
+        # one slot per booking per day: only days that are new for this booking need a capacity check
+        counted_before = bool(old) and old["status"] in s["capacity_statuses"]
+        days = {e["event_date"] for e in final}
+        for d in sorted(days if not counted_before else days - {e["event_date"] for e in old_events}):
+            capacity_guard(await capacity_state(d, s, exclude_id=bid), status, s, body.confirm_capacity)
+        overlap_guard(final, body.confirm_overlap)
+        if old and status not in s["inactive_booking_statuses"]:
+            conf = await reschedule_conflicts(bid, old_events, final, s)
             if conf:
                 err(409, "Rescheduling creates team conflicts: " + "; ".join(conf) + ". Reassign those members first.", "assignment_conflict")
         items = [{**i.model_dump(), "amount": money(i.quantity * i.rate)} for i in body.items]
-        data = {**body.model_dump(exclude={"confirm_capacity", "items"}), "items": items, "status": status,
+        data = {**body.model_dump(exclude={"confirm_capacity", "confirm_overlap", "items", "events"}), **summ, "end_date": max(e["event_date"] for e in final),
+                "items": items, "status": status,
                 "client_name": cl["name"], "client_phone": cl["phone"], "total_amount": money(body.total_amount), "updated_at": now_iso()}
         if old:
             if old.get("total_amount") != data["total_amount"]:
                 paid = (await finance_for([old]))[bid]["received"]
                 if data["total_amount"] < paid and not s["allow_overpayment"]:
                     err(422, f"Total cannot be below the amount already received ({fmt_money(paid, s)})", "validation")
+            await write_events(cl["id"], bid, old_events, final)
             await db.bookings.update_one({"id": bid}, {"$set": data})
             changes = [f"{k}: {old.get(k)} → {data[k]}" for k in ("event_date", "start_time", "end_time", "status", "total_amount", "venue") if old.get(k) != data[k]]
+            sig = lambda evs: sorted((e.get("id") or "new", *[str(e.get(k)) for k in EVENT_FIELDS[:-1]]) for e in evs)
+            if sig(old_events) != sig(final):
+                changes.append("events changed")
             await log_activity(user, "Booking updated", "; ".join(changes), booking_id=bid, client_id=cl["id"], entity_type="booking")
         else:
             bid = new_id("bkg")
@@ -818,23 +1207,109 @@ async def save_booking(body: BookingIn, user: dict, s: dict, bid: Optional[str] 
                          "checklist": [{"id": new_id("chk"), **c, "done": False} for c in s["checklist_items"]],
                          "prep_notes": "", "created_at": now_iso()})
             await db.bookings.insert_one(data)
-            await log_activity(user, "Booking created", f"{body.event_type} on {body.event_date} ({status})", booking_id=bid,
-                               client_id=cl["id"], entity_type="booking")
+            await write_events(cl["id"], bid, [], final)
+            await log_activity(user, "Booking created",
+                               f"{summ['event_type']} on {summ['event_date']} ({status})" + (f", {len(final)} events" if len(final) > 1 else ""),
+                               booking_id=bid, client_id=cl["id"], entity_type="booking")
             if s["lead_statuses"] and "Booked" in s["lead_statuses"]:
                 await db.clients.update_one({"id": cl["id"]}, {"$set": {"status": "Booked"}})
-    return await db.bookings.find_one({"id": bid}, {"_id": 0})
+    out = await db.bookings.find_one({"id": bid}, {"_id": 0})
+    out["events"] = await booking_events_of(bid)
+    return out
+
+
+async def change_booking_events(bid: str, user: dict, build, confirm_capacity: bool, confirm_overlap: bool, action: str, detail: str) -> dict:
+    """Add / change / remove events of an existing booking. `build(old_events)` returns the new list of events."""
+    s = await get_settings()
+    async with capacity_lock:
+        b = await db.bookings.find_one({"id": bid}, {"_id": 0})
+        if not b:
+            err(404, "Booking not found", "not_found")
+        if b["status"] in s["inactive_booking_statuses"]:
+            err(409, "Cannot change events of a cancelled booking", "inactive")
+        old = await booking_events_of(bid)
+        final = build(old)
+        if not final:
+            err(422, "A booking needs at least one event", "validation")
+        summ = summarize_events(final)
+        for d in sorted({e["event_date"] for e in final} - {e["event_date"] for e in old}):
+            capacity_guard(await capacity_state(d, s, exclude_id=bid), b["status"], s, confirm_capacity)
+        overlap_guard(final, confirm_overlap)
+        conf = await reschedule_conflicts(bid, old, final, s)
+        if conf:
+            err(409, "Rescheduling creates team conflicts: " + "; ".join(conf) + ". Reassign those members first.", "assignment_conflict")
+        await write_events(b["client_id"], bid, old, final)
+        await db.bookings.update_one({"id": bid}, {"$set": {**summ, "end_date": max(e["event_date"] for e in final), "updated_at": now_iso()}})
+        await db.clients.update_one({"id": b["client_id"]}, {"$set": summ})
+        await log_activity(user, action, detail, booking_id=bid, client_id=b["client_id"], entity_type="booking")
+    return await get_booking(bid, user)
+
+
+class EventChange(EventIn):
+    confirm_capacity: bool = False
+    confirm_overlap: bool = False
+
+
+@api.post("/bookings/{bid}/events")
+async def add_booking_event(bid: str, body: EventChange, user: dict = Depends(owner_user)):
+    fields = clean_event(body, await get_settings())
+    return await change_booking_events(bid, user, lambda old: [*old, fields], body.confirm_capacity, body.confirm_overlap,
+                                       "Event added", f"{fields['sub_event']} on {fields['event_date']}")
+
+
+@api.put("/events/{eid}")
+async def update_event(eid: str, body: EventChange, user: dict = Depends(active_user)):
+    s = await get_settings()
+    ev = await db.client_events.find_one({"id": eid}, {"_id": 0})
+    if not ev:
+        err(404, "Event not found", "not_found")
+    fields = clean_event(body, s, ev)
+    if ev.get("booking_id"):
+        if user["role"] != "owner":
+            err(403, "Only the studio owner can change events of a booking.", "forbidden")
+        return await change_booking_events(ev["booking_id"], user, lambda old: [{**e, **fields} if e["id"] == eid else e for e in old],
+                                           body.confirm_capacity, body.confirm_overlap, "Event updated", f"{fields['sub_event']} on {fields['event_date']}")
+    others = [e for e in await client_events(ev["client_id"]) if e["id"] != eid]
+    overlap_guard([*others, {**ev, **fields}], body.confirm_overlap)
+    await db.client_events.update_one({"id": eid}, {"$set": fields})
+    alls = [*others, {**ev, **fields}]
+    await db.clients.update_one({"id": ev["client_id"]}, {"$set": summarize_events(alls)})
+    await log_activity(user, "Event updated", f"{fields['sub_event']} on {fields['event_date']}", client_id=ev["client_id"], entity_type="client")
+    return await db.client_events.find_one({"id": eid}, {"_id": 0})
+
+
+@api.delete("/events/{eid}")
+async def delete_event(eid: str, user: dict = Depends(active_user)):
+    ev = await db.client_events.find_one({"id": eid}, {"_id": 0})
+    if not ev:
+        err(404, "Event not found", "not_found")
+    if ev.get("booking_id"):
+        if user["role"] != "owner":
+            err(403, "Only the studio owner can remove events of a booking.", "forbidden")
+        await change_booking_events(ev["booking_id"], user, lambda old: [e for e in old if e["id"] != eid], False, True,
+                                    "Event removed", ev_label(ev))
+        return {"ok": True}
+    await db.client_events.delete_one({"id": eid})
+    rest = await client_events(ev["client_id"])
+    if rest:
+        await db.clients.update_one({"id": ev["client_id"]}, {"$set": summarize_events(rest)})
+    await log_activity(user, "Event removed", ev_label(ev), client_id=ev["client_id"], entity_type="client")
+    return {"ok": True}
 
 
 @api.get("/bookings")
 async def list_bookings(start: Optional[str] = None, end: Optional[str] = None, status: str = "", event_type: str = "",
                         q: str = "", user: dict = Depends(active_user)):
     f: Dict[str, Any] = {}
-    if start or end:
-        f["event_date"] = {k: v for k, v in (("$gte", start), ("$lte", end)) if v}
+    if start or end or event_type:  # a multi-event booking matches when ANY of its events matches
+        ef: Dict[str, Any] = {"booking_id": {"$ne": None}}
+        if start or end:
+            ef["event_date"] = {k: v for k, v in (("$gte", start), ("$lte", end)) if v}
+        if event_type:
+            ef["event_type"] = event_type
+        f["id"] = {"$in": list({e["booking_id"] for e in await db.client_events.find(ef, {"_id": 0, "booking_id": 1}).to_list(20000)})}
     if status:
         f["status"] = status
-    if event_type:
-        f["event_type"] = event_type
     if q:
         rx = {"$regex": re.escape(q), "$options": "i"}
         f["$or"] = [{"client_name": rx}, {"venue": rx}, {"event_type": rx}]
@@ -854,6 +1329,7 @@ async def update_booking(bid: str, body: BookingIn, user: dict = Depends(owner_u
 
 class ConvertIn(BaseModel):
     confirm_capacity: bool = False
+    confirm_overlap: bool = False
     status: Optional[str] = None
 
 
@@ -867,17 +1343,22 @@ async def convert_quote(qid: str, body: ConvertIn, user: dict = Depends(owner_us
         err(409, "Already converted to a booking", "locked")
     if q["status"] != s["quote_accepted_status"]:
         err(409, f"Mark the quotation as '{s['quote_accepted_status']}' before converting", "not_accepted")
-    if not q.get("start_time") or not q.get("end_time"):
-        err(422, "Add start and end time to the quotation before converting (needed for team scheduling)", "validation")
-    bk = BookingIn(client_id=q["client_id"], event_type=q["event_type"], event_date=q["event_date"], start_time=q["start_time"],
-                   end_time=q["end_time"], venue=q.get("venue", ""), notes=q.get("details", ""),
+    evs = await events_of_quote(q)
+    if not evs:
+        err(422, "This client has no events to book", "validation")
+    for e in evs:
+        if not e.get("start_time") or not e.get("end_time"):
+            err(422, f"Add start and end time to '{ev_label(e)}' before converting (needed for team scheduling)", "validation")
+    summ = summarize_events(evs)
+    bk = BookingIn(client_id=q["client_id"], event_type=summ["event_type"], event_date=summ["event_date"], start_time=summ["start_time"],
+                   end_time=summ["end_time"], venue=summ["venue"], notes=q.get("details", ""),
                    items=[LineItem(**{k: i[k] for k in ("description", "service", "kind", "quantity", "rate")}) for i in q["items"]],
-                   total_amount=q["total"], status=body.status, confirm_capacity=body.confirm_capacity)
+                   total_amount=q["total"], status=body.status, confirm_capacity=body.confirm_capacity, confirm_overlap=body.confirm_overlap)
     claim = await db.quotations.find_one_and_update({"id": qid, "booking_id": None}, {"$set": {"booking_id": "__converting__"}})
     if not claim:
         err(409, "Already converted to a booking", "locked")
     try:
-        b = await save_booking(bk, user, s, quotation=q)
+        b = await save_booking(bk, user, s, quotation=q, link_event_ids=[e["id"] for e in evs])
     except BaseException:
         await db.quotations.update_one({"id": qid, "booking_id": "__converting__"}, {"$set": {"booking_id": None}})
         raise
@@ -1004,21 +1485,32 @@ async def get_member(mid: str, user: dict = Depends(active_user)):
     return out
 
 
-async def busy_slots(event_date: str, s: dict, member_id: Optional[str] = None, exclude_booking: Optional[str] = None) -> List[dict]:
-    """All active-booking assignment slots on a date (2 queries regardless of team size)."""
+async def _nothing():
+    return None
+
+
+async def busy_slots(event_date: str, s: dict, member_id: Optional[str] = None, exclude_booking: Optional[str] = None,
+                     exclude_assignment: Optional[str] = None) -> List[dict]:
+    """All active-booking assignment slots on a date. A slot is the assigned EVENT's time (3 queries regardless of team size)."""
     f: Dict[str, Any] = {"event_date": event_date}
     if member_id:
         f["member_id"] = member_id
-    asg = [a for a in await db.assignments.find(f, {"_id": 0}).to_list(5000) if a["booking_id"] != exclude_booking]
+    asg = [a for a in await db.assignments.find(f, {"_id": 0}).to_list(5000) if a["booking_id"] != exclude_booking and a["id"] != exclude_assignment]
     if not asg:
         return []
-    bks = {b["id"]: b for b in await db.bookings.find({"id": {"$in": list({a["booking_id"] for a in asg})}}, {"_id": 0}).to_list(5000)}
+    ev_ids = list({a["event_id"] for a in asg if a.get("event_id")})
+    bks, evs = await asyncio.gather(
+        db.bookings.find({"id": {"$in": list({a["booking_id"] for a in asg})}}, {"_id": 0}).to_list(5000),
+        db.client_events.find({"id": {"$in": ev_ids}}, {"_id": 0}).to_list(5000) if ev_ids else _nothing())
+    bks = {b["id"]: b for b in bks}
+    evs = {e["id"]: e for e in evs or []}
     out = []
     for a in asg:
-        b = bks.get(a["booking_id"])
+        b, e = bks.get(a["booking_id"]), evs.get(a.get("event_id"))
         if b and b["status"] not in s["inactive_booking_statuses"]:
-            out.append({"member_id": a["member_id"], "booking_id": b["id"], "client_name": b["client_name"],
-                        "start_time": a.get("reporting_time") or b["start_time"], "end_time": b["end_time"], "role": a["role"]})
+            out.append({"member_id": a["member_id"], "booking_id": b["id"], "event_id": a.get("event_id"), "client_name": b["client_name"],
+                        "event_name": ev_label(e) if e else "", "start_time": a.get("reporting_time") or (e or b)["start_time"],
+                        "end_time": (e or b)["end_time"], "role": a["role"]})
     return out
 
 
@@ -1028,23 +1520,40 @@ def overlapping(slots: List[dict], mid: str, start: str, end: str, s: dict) -> L
             if x["member_id"] == mid and mins(start) < mins(x["end_time"]) + buf and mins(x["start_time"]) < mins(end) + buf]
 
 
-async def member_conflicts(mid: str, event_date: str, start: str, end: str, s: dict, exclude_booking: Optional[str] = None) -> List[dict]:
-    return overlapping(await busy_slots(event_date, s, mid, exclude_booking), mid, start, end, s)
+async def member_conflicts(mid: str, event_date: str, start: str, end: str, s: dict, exclude_booking: Optional[str] = None,
+                           exclude_assignment: Optional[str] = None) -> List[dict]:
+    return overlapping(await busy_slots(event_date, s, mid, exclude_booking, exclude_assignment), mid, start, end, s)
+
+
+def pick_event(events: List[dict], b: dict, event_id: Optional[str]) -> dict:
+    """The event an assignment is for (the booking's only event when none is named)."""
+    if event_id:
+        e = next((x for x in events if x["id"] == event_id), None)
+        if not e:
+            err(404, "Event not found in this booking", "not_found")
+        return e
+    if len(events) == 1:
+        return events[0]
+    if not events:  # booking without event rows: fall back to the booking's own time
+        return {"id": None, "sub_event": "", "event_type": b["event_type"], "event_date": b["event_date"], "start_time": b["start_time"], "end_time": b["end_time"]}
+    err(422, "Choose which event this person is assigned to", "validation")
 
 
 @api.get("/bookings/{bid}/availability")
-async def availability(bid: str, user: dict = Depends(active_user)):
+async def availability(bid: str, event_id: Optional[str] = None, user: dict = Depends(active_user)):
+    """Who is free for ONE event of the booking (the first event when none is named)."""
     s = await get_settings()
     b = await db.bookings.find_one({"id": bid}, {"_id": 0})
     if not b:
         err(404, "Booking not found", "not_found")
+    events = await booking_events_of(bid)
+    e = pick_event(events, b, event_id) if event_id or len(events) <= 1 else events[0]
     out = []
-    members, slots, here = await asyncio.gather(db.team_members.find({"active": True}, {"_id": 0}).sort("name", 1).to_list(1000),
-                                                busy_slots(b["event_date"], s, exclude_booking=bid),
-                                                db.assignments.find({"booking_id": bid}, {"_id": 0}).to_list(500))
-    here_ids = {a["member_id"] for a in here}
+    members, slots = await asyncio.gather(db.team_members.find({"active": True}, {"_id": 0}).sort("name", 1).to_list(1000), busy_slots(e["event_date"], s))
+    here_ids = {x["member_id"] for x in slots if x["event_id"] == e["id"] and x["booking_id"] == bid}
+    slots = [x for x in slots if not (x["event_id"] == e["id"] and x["booking_id"] == bid)]
     for m in members:
-        conf = overlapping(slots, m["id"], b["start_time"], b["end_time"], s)
+        conf = overlapping(slots, m["id"], e["start_time"], e["end_time"], s)
         same_day = any(x["member_id"] == m["id"] for x in slots)
         status = "assigned" if m["id"] in here_ids else ("conflict" if conf else ("booked_same_day" if same_day else "available"))
         if user["role"] != "owner":
@@ -1069,6 +1578,7 @@ async def team_availability(event_date: str, start: Optional[str] = None, end: O
 class AssignIn(BaseModel):
     member_id: str
     role: str
+    event_id: Optional[str] = None  # which event of the booking; optional when the booking has just one
     rate: Optional[float] = None
     reporting_time: Optional[str] = ""
     instructions: Optional[str] = ""
@@ -1088,26 +1598,29 @@ async def add_assignment(bid: str, body: AssignIn, user: dict = Depends(owner_us
         err(404, "Team member not found or inactive", "not_found")
     if not body.role:
         err(422, "Select a role", "validation")
+    ev = pick_event(await booking_events_of(bid), b, body.event_id)
     check_time(body.reporting_time, "Reporting time")
-    if body.reporting_time and mins(body.reporting_time) >= mins(b["end_time"]):
+    if body.reporting_time and mins(body.reporting_time) >= mins(ev["end_time"]):
         err(422, "Reporting time must be before the event end time", "validation")
     rate = body.rate if body.rate is not None else float(m.get("default_rates", {}).get(body.role, 0))
     if rate < 0:
         err(422, "Rate cannot be negative", "validation")
     async with assign_lock:
-        if await db.assignments.find_one({"booking_id": bid, "member_id": m["id"]}):
+        if await db.assignments.find_one({"booking_id": bid, "member_id": m["id"], "event_id": ev["id"]}):
             err(409, f"{m['name']} is already assigned to this event", "duplicate")
-        conf = await member_conflicts(m["id"], b["event_date"], body.reporting_time or b["start_time"], b["end_time"], s, exclude_booking=bid)
+        # conflicts include this member's other events of the same booking
+        conf = await member_conflicts(m["id"], ev["event_date"], body.reporting_time or ev["start_time"], ev["end_time"], s)
         if conf:
             c = conf[0]
-            err(409, f"{m['name']} is already booked for {c['client_name']} ({c['start_time']}-{c['end_time']}) on {b['event_date']}.",
+            what = f"{c['client_name']}" + (f" - {c['event_name']}" if c.get("event_name") else "")
+            err(409, f"{m['name']} is already booked for {what} ({c['start_time']}-{c['end_time']}) on {ev['event_date']}.",
                 "assignment_conflict", conflicts=conf)
-        doc = {"id": new_id("asg"), "booking_id": bid, "member_id": m["id"], "member_name": m["name"], "member_phone": m["phone"],
+        doc = {"id": new_id("asg"), "booking_id": bid, "event_id": ev["id"], "member_id": m["id"], "member_name": m["name"], "member_phone": m["phone"],
                "role": body.role, "rate": money(rate), "reporting_time": body.reporting_time or "", "instructions": body.instructions,
-               "notes": body.notes, "event_date": b["event_date"], "created_at": now_iso()}
+               "notes": body.notes, "event_date": ev["event_date"], "created_at": now_iso()}
         await db.assignments.insert_one(doc)
     doc.pop("_id", None)
-    await log_activity(user, "Team assigned", f"{m['name']} as {body.role} @ {fmt_money(rate, s)}", booking_id=bid,
+    await log_activity(user, "Team assigned", f"{m['name']} as {body.role} for {ev_label(ev)} @ {fmt_money(rate, s)}", booking_id=bid,
                        client_id=b["client_id"], entity_type="assignment")
     return doc
 
@@ -1137,9 +1650,11 @@ async def update_assignment(aid: str, body: AssignUpdate, user: dict = Depends(o
         payment_lock.release()
     if body.rate < paid and not s["allow_team_overpayment"]:
         err(422, f"Rate cannot be below the amount already paid ({fmt_money(paid, s)})", "validation")
+    ev = await db.client_events.find_one({"id": a.get("event_id")}, {"_id": 0}) if a.get("event_id") else None
+    ev = ev or {"event_date": b["event_date"], "end_time": b["end_time"], "start_time": b["start_time"]}
     async with assign_lock:
         if body.reporting_time:
-            conf = await member_conflicts(a["member_id"], b["event_date"], body.reporting_time, b["end_time"], s, exclude_booking=b["id"])
+            conf = await member_conflicts(a["member_id"], ev["event_date"], body.reporting_time, ev["end_time"], s, exclude_assignment=aid)
             if conf:
                 err(409, f"New reporting time conflicts with {conf[0]['client_name']}", "assignment_conflict")
         await db.assignments.update_one({"id": aid}, {"$set": body.model_dump()})
@@ -1428,12 +1943,35 @@ def ftime(t: Optional[str]) -> str:
     return f"{(h % 12) or 12}:{m:02d} {'AM' if h < 12 else 'PM'}"
 
 
+def svc_line(i: dict) -> str:
+    return f"• {i['description']}" + ("" if i.get("kind") == "addon" else f" x{i['quantity']:g}")
+
+
+def events_text(events: List[dict]) -> str:
+    """One line per event: name, date, time, venue and photographers with their roles."""
+    lines = []
+    for e in events:
+        roles = ", ".join(f"{r['count']} {r['role']}" for r in e.get("roles") or [])
+        n = e.get("photographers_needed") or 0
+        team = f" - Crew: {roles}" if roles else (f" - {n} crew" if n else "")
+        venue = f", {e['venue']}" if e.get("venue") else ""
+        lines.append(f"• {ev_label(e)}: {fdate(e['event_date'])}, {ftime(e.get('start_time'))} - {ftime(e.get('end_time'))}{venue}{team}")
+    return "\n".join(lines)
+
+
+def event_dates_text(events: List[dict]) -> str:
+    days = sorted({e["event_date"] for e in events})
+    return fdate(days[0]) if len(days) == 1 else f"{fdate(days[0])} to {fdate(days[-1])}"
+
+
 @api.post("/messages/render")
 async def render_message(body: MessageIn, user: dict = Depends(active_user)):
     s = await get_settings()
     tpl = s["templates"].get(body.kind)
     if tpl is None:
         err(422, "Unknown message template", "validation")
+    if body.kind == "team_assignment" and tpl == OLD_TEAM_TEMPLATE:
+        tpl = DEFAULT_SETTINGS["templates"]["team_assignment"]  # the stock wording is replaced by the one that lists every event
     if user["role"] != "owner" and body.kind != "delivery":
         err(403, "Only the owner can send this message", "forbidden")
     v: Dict[str, Any] = {"studio_name": s["studio_name"], "studio_phone": s["phone"]}
@@ -1445,21 +1983,35 @@ async def render_message(body: MessageIn, user: dict = Depends(active_user)):
         v.update(client_name=q["client_name"], quote_number=q["number"], event_type=q["event_type"], event_date=fdate(q["event_date"]),
                  venue=q.get("venue") or "venue to be confirmed", start_time=ftime(q.get("start_time")), end_time=ftime(q.get("end_time")),
                  total=fmt_money(q["total"], s), valid_until=fdate(q["valid_until"]),
-                 services="\n".join(f"• {i['description']} x{i['quantity']:g}" for i in q["items"]))
+                 services="\n".join(svc_line(i) for i in q["items"]))
         phone = q["client_phone"]
+        evs = await events_of_quote(q)
+        if evs:
+            v["events"] = events_text(evs)
+            if len(evs) > 1:  # several events: show the whole date range and list every event
+                v["event_date"] = event_dates_text(evs)
+                if "{events}" not in tpl:
+                    tpl += "\n\nEvents:\n{events}"
     if body.booking_id:
         b = await db.bookings.find_one({"id": body.booking_id}, {"_id": 0})
         if not b:
             err(404, "Booking not found", "not_found")
         fin = (await finance_for([b]))[b["id"]]
         asg = await db.assignments.find({"booking_id": b["id"]}, {"_id": 0}).to_list(100)
-        services = [f"• {i['description']} x{i['quantity']:g}" for i in b.get("items", [])]
+        services = [svc_line(i) for i in b.get("items", [])]
         if asg:
             services.append("Team: " + ", ".join(f"{a['role']}" for a in asg))
         v.update(client_name=b["client_name"], event_type=b["event_type"], event_date=fdate(b["event_date"]), venue=b.get("venue") or "venue to be confirmed",
                  start_time=ftime(b["start_time"]), end_time=ftime(b["end_time"]), total=fmt_money(fin["total"], s),
                  received=fmt_money(fin["received"], s), balance=fmt_money(fin["balance"], s), services="\n".join(services) or "-")
         phone = b["client_phone"]
+        evs = await booking_events_of(b["id"])
+        if evs:
+            v["events"] = events_text(evs)
+            if len(evs) > 1:
+                v["event_date"] = event_dates_text(evs)
+                if "{events}" not in tpl and body.kind == "booking_confirmation":
+                    tpl += "\n\nEvents:\n{events}"
         if body.payment_id:
             p = await db.client_payments.find_one({"id": body.payment_id, "booking_id": b["id"]}, {"_id": 0})
             if not p:
@@ -1484,8 +2036,23 @@ async def render_message(body: MessageIn, user: dict = Depends(active_user)):
         a = await db.assignments.find_one({"id": body.assignment_id}, {"_id": 0})
         if not a:
             err(404, "Assignment not found", "not_found")
-        v.update(member_name=a["member_name"], role=a["role"], instructions=a.get("instructions") or "-",
-                 reporting_time=ftime(a.get("reporting_time") or (await db.bookings.find_one({"id": a["booking_id"]}))["start_time"]))
+        bk = await db.bookings.find_one({"id": a["booking_id"]}, {"_id": 0})
+        evs = {e["id"]: e for e in await booking_events_of(a["booking_id"])}
+        mine = await db.assignments.find({"booking_id": a["booking_id"], "member_id": a["member_id"]}, {"_id": 0}).to_list(100)
+        mine.sort(key=lambda x: ((evs.get(x.get("event_id")) or bk)["event_date"], (evs.get(x.get("event_id")) or bk)["start_time"] or ""))
+        lines = []
+        for x in mine:  # everything this person does for the booking goes in ONE message: event, role, reporting and event time
+            e = evs.get(x.get("event_id")) or bk
+            lines.append(f"• {ev_label(e) if x.get('event_id') in evs else bk['event_type']} - {x['role']}: {fdate(e['event_date'])}, "
+                         + (f"report {ftime(x['reporting_time'])}, " if x.get("reporting_time") else "")
+                         + f"event {ftime(e['start_time'])} - {ftime(e['end_time'])}" + (f", {e['venue']}" if e.get("venue") else ""))
+        e = evs.get(a.get("event_id")) or bk
+        v.update(member_name=a["member_name"], role=a["role"], instructions=a.get("instructions") or "-", client_name=bk["client_name"],
+                 event_type=bk["event_type"], event_date=fdate(e["event_date"]), start_time=ftime(e["start_time"]), end_time=ftime(e["end_time"]),
+                 venue=e.get("venue") or bk.get("venue") or "venue to be confirmed", reporting_time=ftime(a.get("reporting_time") or e["start_time"]),
+                 schedule="\n".join(lines))
+        if "{schedule}" not in tpl and len(mine) > 1:
+            tpl += "\n\nYour schedule:\n{schedule}"
         phone = a["member_phone"]
     digits = re.sub(r"\D", "", phone)
     if len(digits) == 10 and s.get("default_country_code"):
@@ -1535,23 +2102,29 @@ async def dashboard(user: dict = Depends(active_user)):
 
     async def none():
         return None
+    next_day: Dict[str, str] = {}  # booking -> its first event day from today on (a booking can span several days)
+    for e in await db.client_events.find({"booking_id": {"$ne": None}, "event_date": {"$gte": today, "$lte": week}}, {"_id": 0, "booking_id": 1, "event_date": 1}).to_list(2000):
+        next_day[e["booking_id"]] = min(e["event_date"], next_day.get(e["booking_id"], "9999"))
     up, new_clients, confirmed, cap, members, slots, past, quotes, allb, pays = await asyncio.gather(
-        db.bookings.find({"event_date": {"$gte": today, "$lte": week}, "status": {"$nin": inactive}}, {"_id": 0}).sort([("event_date", 1), ("start_time", 1)]).to_list(200),
+        db.bookings.find({"id": {"$in": list(next_day)}, "status": {"$nin": inactive}}, {"_id": 0}).to_list(200) if next_day else none(),
         db.clients.find({"status": {"$in": lead0}, "archived": {"$ne": True}}, {"_id": 0}).sort("created_at", -1).to_list(10),
-        db.bookings.count_documents({"event_date": {"$gte": today}, "status": {"$in": s["capacity_statuses"]}}),
+        db.bookings.count_documents({"end_date": {"$gte": today}, "status": {"$in": s["capacity_statuses"]}}),
         capacity_state(today, s),
         db.team_members.find({"active": True}, {"_id": 0, "default_rates": 0}).to_list(500),
         busy_slots(today, s),
-        db.bookings.find({"event_date": {"$lt": today}, "status": {"$nin": inactive}}, {"_id": 0, "id": 1, "client_name": 1, "event_type": 1, "event_date": 1}).to_list(2000),
+        db.bookings.find({"end_date": {"$lt": today}, "status": {"$nin": inactive}}, {"_id": 0, "id": 1, "client_name": 1, "event_type": 1, "event_date": 1}).to_list(2000),
         db.quotations.find({"status": s["quote_sent_status"], "booking_id": None}, {"_id": 0, "revisions": 0}).sort("created_at", -1).to_list(10) if owner else none(),
         db.bookings.find({"status": {"$nin": inactive}}, {"_id": 0}).to_list(5000) if owner else none(),
         db.client_payments.find({"voided": {"$ne": True}, "date": {"$regex": f"^{today[:7]}"}}, {"_id": 0, "amount": 1}).to_list(10000) if owner else none())
     up, dls, fin = await asyncio.gather(
-        enrich_bookings(up, owner),
+        enrich_bookings(up or [], owner),
         db.deliverables.find({"booking_id": {"$in": [b["id"] for b in past]}}, {"_id": 0, "booking_id": 1, "stage": 1}).to_list(5000),
         finance_for(allb) if owner and allb else none())
-    out = {"today": [b for b in up if b["event_date"] == today], "upcoming": [b for b in up if b["event_date"] > today][:10],
-           "new_clients": new_clients, "missing_team": [b for b in up if not b["team"]],
+    for b in up:
+        b["next_event_date"] = next_day[b["id"]]
+    up.sort(key=lambda b: (b["next_event_date"], b["start_time"] or ""))
+    out = {"today": [b for b in up if b["next_event_date"] == today], "upcoming": [b for b in up if b["next_event_date"] > today][:10],
+           "new_clients": new_clients, "missing_team": [b for b in up if b["unstaffed_events"]],
            "incomplete_prep": [b for b in up if b["prep_total"] and b["prep_done"] < b["prep_total"]],
            "confirmed_upcoming": confirmed, "capacity_today": cap,
            "team_today": [{"id": m["id"], "name": m["name"], "roles": m["roles"], "busy": any(x["member_id"] == m["id"] for x in slots)} for m in members]}
@@ -1578,30 +2151,38 @@ async def reminders(user: dict = Depends(active_user)):
         return {"enabled": False, "notify_time": r["notify_time"], "items": []}
     inactive = s["inactive_booking_statuses"]
     horizon = (today + timedelta(days=max(int(r["missing_team_days_before"]), int(r["event_days_before"]), int(r["payment_due_days_before"]), int(r["prep_days_before"])))).isoformat()
-    up = await enrich_bookings(await db.bookings.find({"event_date": {"$gte": today.isoformat(), "$lte": horizon}, "status": {"$nin": inactive}}, {"_id": 0}).to_list(500), owner)
+    first_ev: Dict[str, dict] = {}  # booking -> its next event (from today on, inside the horizon)
+    for e in await db.client_events.find({"booking_id": {"$ne": None}, "event_date": {"$gte": today.isoformat(), "$lte": horizon}}, {"_id": 0}).to_list(2000):
+        cur = first_ev.get(e["booking_id"])
+        if not cur or (e["event_date"], e["start_time"] or "") < (cur["event_date"], cur["start_time"] or ""):
+            first_ev[e["booking_id"]] = e
+    up = await enrich_bookings(await db.bookings.find({"id": {"$in": list(first_ev)}, "status": {"$nin": inactive}}, {"_id": 0}).to_list(500), owner) if first_ev else []
 
     def add(kind, title, body, when: date, **ref):
         out.append({"id": f"{kind}-{ref.get('booking_id') or ref.get('quotation_id')}", "kind": kind, "title": title, "body": body,
                     "trigger_date": max(when, today).isoformat(), **ref})
     for b in up:
-        d = date.fromisoformat(b["event_date"])
+        nx = first_ev[b["id"]]
+        d = date.fromisoformat(nx["event_date"])
         days = (d - today).days
-        label = f"{b['client_name']} · {b['event_type']} on {fdate(b['event_date'])}"
+        what = ev_label(nx) if len(b["events"]) > 1 else b["event_type"]
+        label = f"{b['client_name']} · {what} on {fdate(nx['event_date'])}"
         if days <= int(r["event_days_before"]):
-            add("event", "Upcoming event", f"{label} at {ftime(b['start_time'])}, {b.get('venue') or ''}", d - timedelta(days=int(r["event_days_before"])), booking_id=b["id"])
-        if days <= int(r["missing_team_days_before"]) and not b["team"]:
-            add("missing_team", "No team assigned", label, d - timedelta(days=int(r["missing_team_days_before"])), booking_id=b["id"])
+            add("event", "Upcoming event", f"{label} at {ftime(nx['start_time'])}, {nx.get('venue') or b.get('venue') or ''}", d - timedelta(days=int(r["event_days_before"])), booking_id=b["id"])
+        if days <= int(r["missing_team_days_before"]) and b["unstaffed_events"]:
+            names = ", ".join(ev_label(e) for e in b["events"] if not e["team"] and e["event_date"] >= today.isoformat())
+            add("missing_team", "No team assigned", f"{label}" + (f" (no team for: {names})" if len(b["events"]) > 1 and names else ""), d - timedelta(days=int(r["missing_team_days_before"])), booking_id=b["id"])
         if days <= int(r["prep_days_before"]) and b["prep_done"] < b["prep_total"]:
             add("prep", "Preparation incomplete", f"{label}: {b['prep_done']}/{b['prep_total']} done", d - timedelta(days=int(r["prep_days_before"])), booking_id=b["id"])
         if owner and days <= int(r["payment_due_days_before"]) and b["finance"]["balance"] > 0:
             add("client_payment", "Client payment due", f"{label}: balance {fmt_money(b['finance']['balance'], s)}", d - timedelta(days=int(r["payment_due_days_before"])), booking_id=b["id"])
-    past = await db.bookings.find({"event_date": {"$lt": today.isoformat()}, "status": {"$nin": inactive}}, {"_id": 0}).to_list(2000)
+    past = await db.bookings.find({"end_date": {"$lt": today.isoformat()}, "status": {"$nin": inactive}}, {"_id": 0}).to_list(2000)
     if past:
         fin = await finance_for(past) if owner else {}
         dls = await db.deliverables.find({"booking_id": {"$in": [b["id"] for b in past]}}, {"_id": 0}).to_list(5000)
         for b in past:
-            d = date.fromisoformat(b["event_date"])
-            label = f"{b['client_name']} · {b['event_type']} ({fdate(b['event_date'])})"
+            d = date.fromisoformat(b["end_date"])  # after the LAST event of the booking
+            label = f"{b['client_name']} · {b['event_type']} ({fdate(b['end_date'])})"
             if owner and fin[b["id"]]["team_pending"] > 0 and (today - d).days >= int(r["team_payment_after_days"]):
                 add("team_payment", "Team payment pending", f"{label}: {fmt_money(fin[b['id']]['team_pending'], s)} due to team", d + timedelta(days=int(r["team_payment_after_days"])), booking_id=b["id"])
             if owner and fin[b["id"]]["balance"] > 0:
@@ -1695,7 +2276,7 @@ async def reports(start: str, end: str, event_type: str = "", user: dict = Depen
 @api.get("/backup")
 async def backup(user: dict = Depends(owner_user)):
     out = {"exported_at": now_iso(), "app": "ShutterFlow", "settings": await get_settings()}
-    for c in ("clients", "quotations", "bookings", "assignments", "team_members", "client_payments", "team_payments", "expenses", "deliverables", "activities"):
+    for c in ("clients", "client_events", "quotations", "bookings", "assignments", "team_members", "client_payments", "team_payments", "expenses", "deliverables", "activities"):
         out[c] = await db[c].find({}, {"_id": 0}).to_list(100000)
     await log_activity(user, "Backup exported", entity_type="backup")
     return out
@@ -1722,6 +2303,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(level
 @app.on_event("startup")
 async def startup():
     await pg.connect()
+    await backfill_events()
 
 
 @app.on_event("shutdown")

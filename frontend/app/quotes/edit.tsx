@@ -1,79 +1,83 @@
 import { useQuery } from "@tanstack/react-query";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { View } from "react-native";
 
 import { api, ApiError, mutate } from "@/src/api";
 import { ClientFields, emptyClient } from "@/src/components/client-fields";
+import { blankEvent, CrewCounters, EventCard, EventDraft, EventSummaryCard, recordToRoles, RoleRecord, rolesToRecord, toPayload, validateEvent } from "@/src/components/event-editor";
 import { useFeedback } from "@/src/feedback";
 import { useMoney, useSettings } from "@/src/hooks";
-import { spacing, useTheme } from "@/src/theme";
-import { Button, Card, DateField, Field, IconButton, Loading, Row, Screen, Section, Segmented, SelectField, T, TimeField } from "@/src/ui";
+import { useTheme } from "@/src/theme";
+import { Button, Card, ErrorView, Field, Loading, Row, Screen, Section, Segmented, SelectField, T } from "@/src/ui";
 
-type Item = { description: string; service: string; kind: string; quantity: string; rate: string };
 const num = (s: string) => (s.trim() === "" ? 0 : Number(s));
 
+/** Loads the quotation (when editing) and the settings, then shows the form filled from them. */
 export default function QuoteEdit() {
   const { id, client_id } = useLocalSearchParams<{ id?: string; client_id?: string }>();
+  const { data: s } = useSettings();
+  const existing = useQuery<any>({ queryKey: ["quote", id], queryFn: () => api(`/quotations/${id}`), enabled: !!id });
+  if (existing.isError) return <Screen title="Quotation"><ErrorView message={(existing.error as Error).message} onRetry={() => existing.refetch()} /></Screen>;
+  if (!s || (id && !existing.data)) return <Screen title="Quotation"><Loading /></Screen>;
+  return <QuoteForm id={id} presetClient={client_id} s={s} quote={existing.data} />;
+}
+
+function QuoteForm({ id, presetClient, s, quote }: { id?: string; presetClient?: string; s: any; quote?: any }) {
   const router = useRouter();
   const money = useMoney();
   const { colors } = useTheme();
   const { toast, confirm } = useFeedback();
-  const { data: s } = useSettings();
-  const existing = useQuery<any>({ queryKey: ["quote", id], queryFn: () => api(`/quotations/${id}`), enabled: !!id });
   const clients = useQuery<any[]>({ queryKey: ["clients", "all"], queryFn: () => api("/clients") });
-  const [mode, setMode] = useState(client_id || id ? "Existing" : "New client");
-  const [clientId, setClientId] = useState(client_id ?? "");
+  const [mode, setMode] = useState(presetClient || id ? "Existing" : "New client");
+  const [clientId, setClientId] = useState(presetClient ?? quote?.client_id ?? "");
   const [nc, setNc] = useState(emptyClient);
-  const [ev, setEv] = useState({ event_type: "", event_date: "", start_time: "", end_time: "", venue: "", details: "" });
-  const [items, setItems] = useState<Item[]>([]);
-  const [disc, setDisc] = useState({ discount: "", discount_type: "amount", advance_amount: "", notes: "", terms: "" });
+  const [ncEvents, setNcEvents] = useState<EventDraft[]>(() => [blankEvent(undefined, "")]); // events of a NEW client
+  const [crews, setCrews] = useState<Record<string, RoleRecord>>({}); // crew edited here for the client's existing events, by event id
+  const [details, setDetails] = useState<string>(quote?.details ?? "");
+  const [services, setServices] = useState<string[]>(() => (quote?.items ?? []).filter((i: any) => i.kind === "addon").map((i: any) => i.description));
+  const [finalAmount, setFinalAmount] = useState<string>(quote ? String(quote.total) : "");
+  const [disc, setDisc] = useState(() => quote ? { notes: quote.notes ?? "", terms: quote.terms ?? "" } : { notes: s.quote_notes ?? "", terms: s.quote_terms ?? "" });
   const [saving, setSaving] = useState(false);
-  const [inited, setInited] = useState(false);
 
-  useEffect(() => {
-    if (inited || !s) return;
-    const q = existing.data;
-    if (id && !q) return;
-    if (q) {
-      setClientId(q.client_id);
-      setEv({ event_type: q.event_type, event_date: q.event_date, start_time: q.start_time ?? "", end_time: q.end_time ?? "", venue: q.venue ?? "", details: q.details ?? "" });
-      setItems(q.items.map((i: any) => ({ ...i, quantity: String(i.quantity), rate: String(i.rate) })));
-      setDisc({ discount: q.discount ? String(q.discount) : "", discount_type: q.discount_type, advance_amount: q.advance_amount ? String(q.advance_amount) : "", notes: q.notes ?? "", terms: q.terms ?? "" });
+  // events of the selected client that are not in a booking yet (when editing, the quotation already carries them)
+  const clientQ = useQuery<any>({ queryKey: ["client", clientId], queryFn: () => api(`/clients/${clientId}`), enabled: mode === "Existing" && !!clientId && !id });
+  const clientEvents: any[] | undefined = clientQ.data?.events;
+  const events: any[] = useMemo(() => (id ? quote?.events ?? [] : (clientEvents ?? []).filter((e: any) => !e.booking_id)), [id, quote, clientEvents]);
+  const crewRoles: string[] = s.crew_roles ?? [];
+  const crewOf = (e: any): RoleRecord => crews[e.id] ?? rolesToRecord(e.roles);
+  const subEvents: Record<string, string[]> = s.sub_events ?? {};
+  const eventTypes: string[] = s.event_types ?? [];
+
+  // tentative amount: every crew member of every event x the rate of their role
+  const estimate = useMemo(() => {
+    const byRole: Record<string, number> = {};
+    const crewsOf: RoleRecord[] = mode === "Existing" ? events.map((e) => crews[e.id] ?? rolesToRecord(e.roles)) : ncEvents.map((d) => d.crew);
+    crewsOf.forEach((c) => Object.entries(c).forEach(([r, n]) => { if (n > 0) byRole[r] = (byRole[r] ?? 0) + n; }));
+    const lines = Object.entries(byRole).map(([role, count]) => ({ role, count, rate: Number(s.crew_rates?.[role] ?? 0) }));
+    return { lines, people: lines.reduce((a, l) => a + l.count, 0), total: lines.reduce((a, l) => a + l.count * l.rate, 0) };
+  }, [mode, events, crews, ncEvents, s.crew_rates]);
+
+  const setNcEvent = (i: number, e: EventDraft) => setNcEvents((p) => p.map((x, n) => (n === i ? e : x)));
+
+  const save = async (force = false, overlap = false): Promise<void> => {
+    const amount = num(finalAmount);
+    if (isNaN(amount) || amount <= 0) return toast("Enter the final amount", "error");
+    if (mode === "Existing") {
+      if (!clientId) return toast("Select a client", "error");
+      if (!events.length) return toast("This client has no events yet. Add the events on the client screen first.", "error");
     } else {
-      setDisc((d) => ({ ...d, notes: s.quote_notes ?? "", terms: s.quote_terms ?? "" }));
+      if (!ncEvents.length) return toast("Add at least one event", "error");
+      for (let i = 0; i < ncEvents.length; i++) {
+        const p = validateEvent(ncEvents[i], i);
+        if (p) return toast(p, "error");
+      }
     }
-    setInited(true);
-  }, [s, existing.data, id, inited]);
-
-  // prefill event fields from a selected client's inquiry details
-  useEffect(() => {
-    if (id || !clientId) return;
-    const c = clients.data?.find((x) => x.id === clientId);
-    if (c) setEv((e) => ({ event_type: e.event_type || c.event_type || "", event_date: e.event_date || c.event_date || "", start_time: e.start_time || c.start_time || "", end_time: e.end_time || c.end_time || "", venue: e.venue || c.venue || "", details: e.details || c.requirements || "" }));
-  }, [clientId, clients.data, id]);
-
-  const totals = useMemo(() => {
-    const sub = items.reduce((a, i) => a + num(i.quantity) * num(i.rate), 0);
-    const d = disc.discount_type === "percent" ? (sub * num(disc.discount)) / 100 : num(disc.discount);
-    const tax = ((sub - d) * Number(s?.tax_percent ?? 0)) / 100;
-    return { sub, d, tax, total: sub - d + tax };
-  }, [items, disc, s]);
-
-  const setItem = (i: number, k: keyof Item, v: string) => setItems((p) => p.map((x, n) => (n === i ? { ...x, [k]: v } : x)));
-  const addService = (name: string) => { const sv = s?.services.find((x: any) => x.name === name); setItems((p) => [...p, { description: name, service: name, kind: "service", quantity: "1", rate: String(sv?.rate ?? 0) }]); };
-  const addPackage = (name: string) => { const pk = s?.packages.find((x: any) => x.name === name); setItems((p) => [...p, { description: `${name}${pk?.description ? ` — ${pk.description}` : ""}`, service: name, kind: "package", quantity: "1", rate: String(pk?.price ?? 0) }]); };
-
-  const save = async (force = false) => {
-    const bad = items.find((i) => isNaN(num(i.quantity)) || isNaN(num(i.rate)));
-    if (bad) return toast("Quantity and rate must be numbers", "error");
-    if (mode === "Existing" && !clientId) return toast("Select a client", "error");
     setSaving(true);
-    const body: any = {
-      ...ev, ...disc, discount: num(disc.discount), advance_amount: num(disc.advance_amount),
-      items: items.map((i) => ({ ...i, quantity: num(i.quantity), rate: num(i.rate) })),
-      ...(mode === "Existing" ? { client_id: clientId } : { new_client: { ...nc, force_new: force } }),
-    };
+    const common = { details, notes: disc.notes, terms: disc.terms, services, final_amount: amount };
+    const body: any = mode === "Existing"
+      ? { ...common, client_id: clientId, events: events.map((e) => ({ event_id: e.id, roles: recordToRoles(crewOf(e)) })) }
+      : { ...common, new_client: { ...nc, event_type: "", event_date: "", start_time: "", end_time: "", venue: "", force_new: force, confirm_overlap: overlap, events: ncEvents.map(toPayload) } };
     try {
       const out = await mutate(id ? `/quotations/${id}` : "/quotations", id ? "PUT" : "POST", body);
       toast(id ? "Quotation updated" : `Quotation ${out.number} saved as draft`);
@@ -83,17 +87,19 @@ export default function QuoteEdit() {
         const m = e.data.matches[0];
         const useExisting = await confirm({ title: "Client already exists", message: `${m.name} (${m.phone}) already has this number. Link the quotation to the existing client?`, confirmText: "Use existing", cancelText: "Create new client" });
         if (useExisting) { setMode("Existing"); setClientId(m.id); toast("Linked to existing client — tap Save again", "info"); }
-        else return save(true);
+        else return save(true, overlap);
+      } else if (e instanceof ApiError && e.code === "event_overlap") {
+        const go = await confirm({ title: "Events overlap", message: `${(e.data?.overlaps ?? []).join("\n")}\n\nSave anyway?`, confirmText: "Save anyway", cancelText: "Go back" });
+        if (go) return save(force, true);
       } else toast((e as Error).message, "error");
     } finally { setSaving(false); }
   };
 
-  if (!inited) return <Screen title="Quotation"><Loading /></Screen>;
   return (
-    <Screen title={id ? `Edit ${existing.data?.number}` : "New quotation"} testID="quote-edit-screen"
-      footer={<><View style={{ flex: 1, justifyContent: "center" }}><T v="caption">Total</T><T v="h2" testID="quote-edit-total">{money(totals.total)}</T></View>
+    <Screen title={id ? `Edit ${quote?.number}` : "New quotation"} testID="quote-edit-screen"
+      footer={<><View style={{ flex: 1, justifyContent: "center" }}><T v="caption">Final amount</T><T v="h2" testID="quote-edit-total">{money(num(finalAmount) || 0)}</T></View>
         <Button style={{ flex: 1 }} title="Save draft" loading={saving} onPress={() => save()} testID="quote-save-button" /></>}>
-      {existing.data && existing.data.status !== s?.quote_draft_status && <T v="caption" color={colors.warning}>Editing a sent quotation saves the previous version in history and creates revision {existing.data.revision + 1}.</T>}
+      {quote && quote.status !== s.quote_draft_status && <T v="caption" color={colors.warning}>Editing a sent quotation saves the previous version in history and creates revision {quote.revision + 1}.</T>}
       <Section title="Client">
         {!id && <Segmented options={["New client", "Existing"]} value={mode} onChange={setMode} testID="quote-client-mode" />}
         {mode === "Existing" ? (
@@ -103,46 +109,41 @@ export default function QuoteEdit() {
           <ClientFields compact v={nc} set={(k, v) => setNc((p) => ({ ...p, [k]: v }))} settings={s} />
         )}
       </Section>
-      <Section title="Event">
-        <SelectField label="Event type *" value={ev.event_type} options={s?.event_types ?? []} onChange={(v) => setEv({ ...ev, event_type: v })} testID="quote-event-type-select" />
-        <DateField label="Event date *" value={ev.event_date} onChange={(v) => setEv({ ...ev, event_date: v })} testID="quote-event-date" />
-        <View style={{ flexDirection: "row", gap: spacing.sm }}>
-          <TimeField label="Start" value={ev.start_time} onChange={(v) => setEv({ ...ev, start_time: v })} testID="quote-start-time" />
-          <TimeField label="End" value={ev.end_time} onChange={(v) => setEv({ ...ev, end_time: v })} testID="quote-end-time" />
-        </View>
-        <Field label="Venue" value={ev.venue} onChangeText={(v) => setEv({ ...ev, venue: v })} testID="quote-venue-input" />
-        <Field label="Details / requirements" value={ev.details} onChangeText={(v) => setEv({ ...ev, details: v })} multiline testID="quote-details-input" />
+      <Section title={`Events & crew (${mode === "Existing" ? events.length : ncEvents.length})`} testID="quote-events-section">
+        {mode === "Existing" ? (
+          !clientId ? <T v="caption">Select a client to see their events.</T>
+          : clientQ.isLoading ? <Loading />
+          : !events.length ? (
+            <Card>
+              <T>This client has no events yet.</T>
+              <Button variant="secondary" icon="add" title="Add events to the client" testID="quote-add-client-events" onPress={() => router.push(`/clients/edit?id=${clientId}`)} />
+            </Card>
+          ) : events.map((e, i) => (
+            <EventSummaryCard key={e.id} e={e} index={i} hideCrew
+              footer={<CrewCounters roles={crewRoles} value={crewOf(e)} testID={`quote-crew-${i}`} onChange={(r) => setCrews((p) => ({ ...p, [e.id]: r }))} />} />
+          ))
+        ) : (
+          <>
+            {ncEvents.map((d, i) => (
+              <EventCard key={d.key} ev={d} index={i} subEvents={subEvents} eventTypes={eventTypes} crewRoles={crewRoles} onChange={(x) => setNcEvent(i, x)} onRemove={() => setNcEvents((p) => p.filter((_, n) => n !== i))} />
+            ))}
+            <Button variant="secondary" icon="add" title="Add event" testID="quote-add-event" onPress={() => setNcEvents((p) => [...p, blankEvent(p[p.length - 1], eventTypes[0] ?? "")])} />
+          </>
+        )}
+        <Field label="Details / requirements" value={details} onChangeText={setDetails} multiline testID="quote-details-input" />
       </Section>
-      <Section title={`Items (${items.length})`}>
-        {items.map((it, i) => (
-          <Card key={i} testID={`quote-item-${i}`}>
-            <View style={{ flexDirection: "row", alignItems: "flex-start" }}>
-              <View style={{ flex: 1 }}><Field label={`Item ${i + 1}${it.kind !== "service" ? ` (${it.kind})` : ""}`} value={it.description} onChangeText={(v) => setItem(i, "description", v)} testID={`quote-item-${i}-description`} /></View>
-              <IconButton name="trash-outline" color={colors.error} testID={`quote-item-${i}-remove`} onPress={() => setItems((p) => p.filter((_, n) => n !== i))} />
-            </View>
-            <View style={{ flexDirection: "row", gap: spacing.sm }}>
-              <View style={{ flex: 1 }}><Field label="Qty" value={it.quantity} onChangeText={(v) => setItem(i, "quantity", v)} keyboardType="decimal-pad" testID={`quote-item-${i}-qty`} /></View>
-              <View style={{ flex: 2 }}><Field label="Rate" value={it.rate} onChangeText={(v) => setItem(i, "rate", v)} keyboardType="decimal-pad" testID={`quote-item-${i}-rate`} /></View>
-            </View>
-            <Row label="Amount" value={money(num(it.quantity) * num(it.rate))} />
-          </Card>
-        ))}
-        <SelectField label="Add service" value="" placeholder="Choose a service" options={(s?.services ?? []).map((x: any) => ({ label: x.name, value: x.name, sub: money(x.rate) }))} onChange={addService} testID="quote-add-service" />
-        {(s?.packages ?? []).length > 0 && <SelectField label="Add package" value="" placeholder="Choose a package" options={s!.packages.map((x: any) => ({ label: x.name, value: x.name, sub: `${money(x.price)} · ${x.description}` }))} onChange={addPackage} testID="quote-add-package" />}
-        {s?.allow_custom_items && <Button variant="secondary" icon="add" title="Add custom item" testID="quote-add-custom" onPress={() => setItems((p) => [...p, { description: "", service: "", kind: "custom", quantity: "1", rate: "" }])} />}
+      <Section title="Services">
+        <SelectField multi label="Services included" value={services} options={s.addon_services ?? []} onChange={setServices} testID="quote-services-select" />
+        <T v="caption">Listed by name on the quotation. No prices are shown for them.</T>
       </Section>
-      <Section title="Pricing">
-        <View style={{ flexDirection: "row", gap: spacing.sm, alignItems: "flex-end" }}>
-          <View style={{ flex: 1 }}><Field label="Discount" value={disc.discount} onChangeText={(v) => setDisc({ ...disc, discount: v })} keyboardType="decimal-pad" testID="quote-discount-input" /></View>
-          <View style={{ flex: 1 }}><Segmented options={["amount", "percent"]} value={disc.discount_type} onChange={(v) => setDisc({ ...disc, discount_type: v })} testID="quote-discount-type" /></View>
-        </View>
-        <Field label="Advance to confirm (optional)" value={disc.advance_amount} onChangeText={(v) => setDisc({ ...disc, advance_amount: v })} keyboardType="decimal-pad" testID="quote-advance-input" />
-        <Card>
-          <Row label="Subtotal" value={money(totals.sub)} />
-          {totals.d ? <Row label="Discount" value={`- ${money(totals.d)}`} /> : null}
-          {totals.tax ? <Row label={`${s?.tax_label} (${s?.tax_percent}%)`} value={money(totals.tax)} /> : null}
-          <Row label="Total" value={money(totals.total)} strong />
+      <Section title="Amount">
+        <Card testID="quote-estimate">
+          <T v="label">Tentative amount (crew × rate)</T>
+          {estimate.lines.length ? estimate.lines.map((l) => <Row key={l.role} label={`${l.role}: ${l.count} × ${money(l.rate)}`} value={money(l.count * l.rate)} />) : <T v="caption">Add crew to the events above to get an estimate.</T>}
+          {estimate.lines.length > 0 && <Row label={`Total for ${estimate.people} crew`} value={money(estimate.total)} strong testID="quote-estimate-total" />}
+          {estimate.total > 0 && <Button small variant="secondary" icon="checkmark" title="Use this amount" testID="quote-use-estimate" onPress={() => setFinalAmount(String(estimate.total))} />}
         </Card>
+        <Field label="Final amount *" value={finalAmount} onChangeText={setFinalAmount} keyboardType="decimal-pad" testID="quote-final-amount-input" hint="The only amount the client sees. You decide it; the estimate is just a guide." />
         <Field label="Notes" value={disc.notes} onChangeText={(v) => setDisc({ ...disc, notes: v })} multiline testID="quote-notes-input" />
         <Field label="Terms & conditions" value={disc.terms} onChangeText={(v) => setDisc({ ...disc, terms: v })} multiline testID="quote-terms-input" />
       </Section>

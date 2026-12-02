@@ -38,9 +38,14 @@ export default function Calendar() {
   const q = useQuery<any[]>({ queryKey: ["bookings", qs.toString()], queryFn: () => api(`/bookings?${qs}`) });
   const byDate = useMemo(() => {
     const m: Record<string, any[]> = {};
-    (q.data ?? []).forEach((b) => (m[b.event_date] ||= []).push(b));
+    // a booking appears on every day it has an event (once per day, however many events that day)
+    (q.data ?? []).forEach((b) => {
+      const days = new Set<string>((b.events ?? []).map((e: any) => e.event_date));
+      if (!days.size) days.add(b.event_date);
+      days.forEach((d) => { if (d >= range.start && d <= range.end) (m[d] ||= []).push(b); });
+    });
     return m;
-  }, [q.data]);
+  }, [q.data, range]);
   const counted = settings?.capacity_statuses ?? [];
   const limit = settings?.daily_capacity ?? 3;
   const countFor = (iso: string) => (byDate[iso] ?? []).filter((b) => !b.is_inactive).length;
@@ -114,7 +119,7 @@ export default function Calendar() {
               <T v="h3" style={{ flex: 1 }}>{fmtDate(iso, true)}</T>
               <DayBadge n={countFor(iso)} full={capFor(iso) >= limit} />
             </Pressable>
-            {(byDate[iso] ?? []).map((b, i) => <BookingCard key={b.id} b={b} index={i} showDate={false} />)}
+            {(byDate[iso] ?? []).map((b, i) => <BookingCard key={b.id} b={b} index={i} showDate={false} day={iso} />)}
           </View>
         ))}
         {mode !== "Week" && (
@@ -123,7 +128,7 @@ export default function Calendar() {
               <T v="h3" style={{ flex: 1 }} testID="calendar-selected-date">{fmtDate(selected, true)}</T>
               <T v="caption" testID="calendar-selected-capacity">{capFor(selected)}/{limit} slots used</T>
             </View>
-            {q.isLoading ? <Loading /> : list.length ? list.map((b, i) => <BookingCard key={b.id} b={b} index={i} showDate={false} />) : <T v="caption">No bookings on this date.</T>}
+            {q.isLoading ? <Loading /> : list.length ? list.map((b, i) => <BookingCard key={b.id} b={b} index={i} showDate={false} day={selected} />) : <T v="caption">No bookings on this date.</T>}
           </View>
         )}
       </ScrollView>

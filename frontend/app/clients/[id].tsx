@@ -5,8 +5,9 @@ import { Linking, View } from "react-native";
 import { api, mutate } from "@/src/api";
 import { useIsOwner } from "@/src/auth";
 import { BookingCard, QuoteCard } from "@/src/components/cards";
+import { EventSummaryCard } from "@/src/components/event-editor";
 import { useFeedback } from "@/src/feedback";
-import { fmtDate, fmtDateTime, fmtTime, useMoney } from "@/src/hooks";
+import { fmtDate, fmtDateTime, useMoney } from "@/src/hooks";
 import { spacing } from "@/src/theme";
 import { Badge, Button, Card, ErrorView, IconButton, Loading, Row, Screen, Section, T } from "@/src/ui";
 
@@ -19,7 +20,7 @@ export default function ClientDetail() {
   const q = useQuery<any>({ queryKey: ["client", id], queryFn: () => api(`/clients/${id}`) });
   if (q.isLoading) return <Screen title="Client"><Loading /></Screen>;
   if (q.isError) return <Screen title="Client"><ErrorView message={(q.error as Error).message} onRetry={() => q.refetch()} /></Screen>;
-  const { client: c, bookings, quotations, payments, deliverables, activities, totals } = q.data;
+  const { client: c, events = [], bookings, quotations, payments, deliverables, activities, totals } = q.data;
   return (
     <Screen title={c.name} subtitle={c.phone} testID="client-detail-screen" onRefresh={() => q.refetch()} refreshing={q.isRefetching}
       right={<IconButton name="create-outline" testID="client-edit-button" onPress={() => router.push(`/clients/edit?id=${id}`)} />}>
@@ -31,9 +32,6 @@ export default function ClientDetail() {
         <Row label="WhatsApp" value={c.phone} />
         {c.alt_phone ? <Row label="Alternate" value={c.alt_phone} /> : null}
         {c.email ? <Row label="Email" value={c.email} /> : null}
-        {c.event_type ? <Row label="Event" value={`${c.event_type} · ${fmtDate(c.event_date)}`} /> : null}
-        {c.start_time ? <Row label="Time" value={`${fmtTime(c.start_time)} – ${fmtTime(c.end_time)}`} /> : null}
-        {c.venue ? <Row label="Venue" value={c.venue} /> : null}
         {c.requirements ? <T v="caption">Requirements: {c.requirements}</T> : null}
         {c.notes ? <T v="caption">Notes: {c.notes}</T> : null}
         <View style={{ flexDirection: "row", gap: spacing.sm, marginTop: spacing.sm }}>
@@ -41,6 +39,9 @@ export default function ClientDetail() {
           {owner && <Button small style={{ flex: 1 }} icon="document-text-outline" title="New quote" testID="client-new-quote-button" onPress={() => router.push(`/quotes/edit?client_id=${id}`)} />}
         </View>
       </Card>
+      <Section title={`Events (${events.length})`} testID="client-events-section">
+        {events.length ? events.map((e: any, i: number) => <EventSummaryCard key={e.id} e={e} index={i} />) : <T v="caption">No events yet. Tap the pencil to add them.</T>}
+      </Section>
       {owner && totals && (
         <Card>
           <Row label="Total contracted" value={money(totals.contracted)} testID="client-total-contracted" />

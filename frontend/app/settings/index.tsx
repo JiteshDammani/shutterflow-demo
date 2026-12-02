@@ -13,7 +13,7 @@ import { Button, Card, Empty, Field, Icon, Loading, Screen, Section, SelectField
 
 const LISTS: [string, string][] = [
   ["event_types", "Event types"], ["lead_statuses", "Client / lead statuses"], ["booking_statuses", "Booking statuses"],
-  ["team_roles", "Team roles & specializations"], ["payment_modes", "Payment modes"], ["quote_statuses", "Quotation statuses"],
+  ["crew_roles", "Crew roles per event (candid, drone...)"], ["addon_services", "Quotation services (editing, album...)"], ["team_roles", "Team roles & specializations"], ["payment_modes", "Payment modes"], ["quote_statuses", "Quotation statuses"],
   ["deliverable_types", "Deliverable types"], ["deliverable_stages", "Deliverable / editing stages"], ["expense_categories", "Expense categories"],
   ["staff_emails", "Staff access (Google emails)"],
 ];
@@ -54,6 +54,13 @@ function SettingsScreen() {
       "quote_prefix", "capacity_statuses", "default_booking_status", "inactive_booking_statuses", "quote_draft_status", "quote_sent_status", "quote_accepted_status", "deliverable_final_stage",
       "allow_custom_items", "allow_overpayment", "allow_team_overpayment"]) body[k] = v[k];
     for (const [k] of NUM_FIELDS) { const n = Number(v[k]); if (String(v[k]).trim() === "" || isNaN(n)) return toast(`Enter a number for ${k.replace(/_/g, " ")}`, "error"); body[k] = n; }
+    const rates: Record<string, number> = {};
+    for (const r of v.crew_roles ?? []) {
+      const n = Number(v.crew_rates?.[r] ?? 0);
+      if (isNaN(n) || n < 0) return toast(`Enter a rate for ${r}`, "error");
+      rates[r] = n;
+    }
+    body.crew_rates = rates;
     const rem: any = { ...v.reminders };
     for (const [k] of REM_FIELDS) { const n = Number(rem[k]); if (isNaN(n) || n < 0) return toast("Reminder days must be 0 or more", "error"); rem[k] = n; }
     if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(rem.notify_time)) return toast("Reminder time must be HH:MM (24h)", "error");
@@ -114,6 +121,12 @@ function SettingsScreen() {
         <SelectField multi label="Statuses that count toward the daily limit" value={v.capacity_statuses} options={v.booking_statuses} onChange={(x) => set("capacity_statuses", x)} testID="settings-capacity-statuses" />
         <SelectField label="Default status for new bookings" value={v.default_booking_status} options={v.booking_statuses} onChange={(x) => set("default_booking_status", x)} testID="settings-default-status" />
         <SelectField multi label="Inactive statuses (release team & excluded from totals)" value={v.inactive_booking_statuses} options={v.booking_statuses} onChange={(x) => set("inactive_booking_statuses", x)} testID="settings-inactive-statuses" />
+      </Section>
+      <Section title="Crew rates (for the tentative amount)" testID="settings-crew-rates">
+        <T v="caption">A quotation shows an estimate: crew count × the rate of each role. The final amount is always typed by you.</T>
+        {(v.crew_roles ?? []).map((r: string) => (
+          <Field key={r} label={r} value={String(v.crew_rates?.[r] ?? "")} onChangeText={(x) => set("crew_rates", { ...v.crew_rates, [r]: x })} keyboardType="decimal-pad" testID={`settings-crew-rate-${r}`} />
+        ))}
       </Section>
       <Section title="Quotations">
         <Field label="Number prefix" value={v.quote_prefix} onChangeText={(x) => set("quote_prefix", x)} autoCapitalize="none" testID="settings-quote_prefix-input" hint={`Next looks like ${v.quote_prefix}-${new Date().getFullYear()}-0001`} />

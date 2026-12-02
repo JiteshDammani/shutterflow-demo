@@ -9,7 +9,7 @@
     "userInterfaceStyle": "light",
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.emergent.shutterflowdemo.yk73t2",
+      "bundleIdentifier": "com.shutterflow.app",
       "infoPlist": {
         "NSPhotoLibraryUsageDescription": "Choose your studio logo for quotations"
       }
@@ -19,10 +19,11 @@
         "foregroundImage": "./assets/images/adaptive-icon.png",
         "backgroundColor": "#18181B"
       },
-      "package": "com.emergent.shutterflowdemo.yk73t2",
+      "package": "com.shutterflow.app",
       "permissions": [
-        "POST_NOTIFICATIONS",
-        "SCHEDULE_EXACT_ALARM"
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.SCHEDULE_EXACT_ALARM",
+        "android.permission.RECORD_AUDIO"
       ]
     },
     "web": {
@@ -65,6 +66,16 @@
     ],
     "experiments": {
       "typedRoutes": true
+    },
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "172f33ea-648d-4ff3-abf0-3844295e83be"
+      }
     }
   }
 }

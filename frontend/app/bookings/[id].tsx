@@ -6,12 +6,13 @@ import { View } from "react-native";
 import { api, mutate } from "@/src/api";
 import { useIsOwner } from "@/src/auth";
 import { DeliveryTab } from "@/src/booking/delivery";
+import { EventSummaryCard } from "@/src/components/event-editor";
 import { MoneyTab } from "@/src/booking/money";
 import { PrepTab } from "@/src/booking/prep";
 import { TeamTab } from "@/src/booking/team";
 import { useFeedback } from "@/src/feedback";
 import { fmtDate, fmtDateTime, fmtTime, useSettings, withCapacity } from "@/src/hooks";
-import { spacing } from "@/src/theme";
+import { spacing, useTheme } from "@/src/theme";
 import { Badge, Button, Card, ErrorView, IconButton, Loading, Row, Screen, Section, Segmented, SelectField, T } from "@/src/ui";
 
 export default function BookingDetail() {
@@ -19,6 +20,7 @@ export default function BookingDetail() {
   const router = useRouter();
   const owner = useIsOwner();
   const { data: s } = useSettings();
+  const { colors } = useTheme();
   const { toast, confirm, message } = useFeedback();
   const [tab, setTab] = useState("Overview");
   const q = useQuery<any>({ queryKey: ["booking", id], queryFn: () => api(`/bookings/${id}`) });
@@ -27,18 +29,23 @@ export default function BookingDetail() {
   const data = q.data;
   const b = data.booking;
   const tabs = owner ? ["Overview", "Team", "Money", "Prep", "Delivery"] : ["Overview", "Team", "Prep", "Delivery"];
+  const events: any[] = b.events ?? [];
+  const multi = events.length > 1;
+  const when = b.end_date && b.end_date !== b.event_date ? `${fmtDate(b.event_date)} – ${fmtDate(b.end_date, true)}` : fmtDate(b.event_date, true);
 
   const changeStatus = async (status: string) => {
     if (s.inactive_booking_statuses.includes(status) && !(await confirm({ title: `Mark as ${status}?`, message: "Team members are released for this time slot and the date frees up capacity. Payments and history are kept.", confirmText: status, danger: true }))) return;
     try {
-      const body = { ...b, items: b.items, status };
+      // events, team and the other computed fields are not part of the booking form: leave them out
+      const { events: _e, team: _t, finance: _f, is_inactive: _i, prep_done: _pd, prep_total: _pt, unstaffed_events: _u, ...body0 } = b;
+      const body = { ...body0, items: b.items, status };
       const out = await withCapacity((ok) => mutate(`/bookings/${id}`, "PUT", { ...body, confirm_capacity: ok }), confirm);
       if (out) toast(`Status: ${status}`);
     } catch (e: any) { toast(e.message, "error"); }
   };
 
   return (
-    <Screen title={b.client_name} subtitle={`${b.event_type} · ${fmtDate(b.event_date, true)}`} testID="booking-detail-screen" onRefresh={() => q.refetch()} refreshing={q.isRefetching}
+    <Screen title={b.client_name} subtitle={`${b.event_type} · ${when}`} testID="booking-detail-screen" onRefresh={() => q.refetch()} refreshing={q.isRefetching}
       right={owner ? <IconButton name="create-outline" testID="booking-edit-button" onPress={() => router.push(`/bookings/edit?id=${id}`)} /> : undefined}>
       <Segmented options={tabs} value={tab} onChange={setTab} testID="booking-tab" />
       {tab === "Overview" && (
@@ -49,13 +56,22 @@ export default function BookingDetail() {
               {b.quote_number ? <T v="caption">From {b.quote_number}</T> : null}
             </View>
             <Row label="Client" value={`${b.client_name} · ${b.client_phone}`} />
-            <Row label="Date" value={fmtDate(b.event_date, true)} />
-            <Row label="Time" value={`${fmtTime(b.start_time)} – ${fmtTime(b.end_time)}`} />
-            <Row label="Venue" value={b.venue || "—"} />
-            <Row label="Team" value={b.team.length ? `${b.team.length} assigned` : "None"} />
+            <Row label={multi ? "Dates" : "Date"} value={when} />
+            {!multi && <Row label="Time" value={`${fmtTime(b.start_time)} – ${fmtTime(b.end_time)}`} />}
+            {!multi && <Row label="Venue" value={b.venue || "—"} />}
+            <Row label="Team" value={b.team.length ? `${new Set(b.team.map((t: any) => t.member_id)).size} people assigned` : "None"} />
             <Row label="Preparation" value={`${b.prep_done}/${b.prep_total}`} />
             {b.notes ? <T v="caption">{b.notes}</T> : null}
           </Card>
+          <Section title={`Events (${events.length})`} testID="booking-events-section">
+            {events.map((e, i) => (
+              <EventSummaryCard key={e.id} e={{ ...e, booking_id: null }} index={i} footer={
+                <View style={{ gap: 2 }}>
+                  {e.team?.length ? e.team.map((t: any) => <T key={t.id} v="caption">{`${t.role}: ${t.member_name}`}</T>) : <T v="caption" color={colors.error}>No team assigned</T>}
+                  {owner && <Button small variant="ghost" icon="people-outline" title="Open team" onPress={() => setTab("Team")} testID={`event-${e.id}-open-team`} />}
+                </View>} />
+            ))}
+          </Section>
           {b.items?.length > 0 && (
             <Card>
               <T v="label">Services</T>
